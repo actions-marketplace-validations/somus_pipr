@@ -1,7 +1,28 @@
 import { z } from "zod";
 
 export { definePipr, definePlugin } from "./builder.js";
-export { md } from "./prompt.js";
+export type { FindingFacets, FindingFields, FindingSchema } from "./finding.js";
+export type {
+  DiagnosticFindingLedger,
+  FindingActorPermission,
+  FindingDatasetCase,
+  FindingDropCode,
+  FindingEvidence,
+  FindingLedger,
+  FindingOutcomeEvent,
+  FindingOutcomeKind,
+  FindingThreadResolution,
+} from "./finding-outcome.js";
+export {
+  diagnosticFindingLedgerSchema,
+  findingDatasetCaseSchema,
+  findingDropCodes,
+  findingLedgerSchema,
+  findingOutcomeEventSchema,
+  findingOutcomeKinds,
+} from "./finding-outcome.js";
+export type { MarkdownBuilder, MarkdownText } from "./markdown.js";
+export { escapeMarkdown, md } from "./markdown.js";
 export type {
   PiprDiffContextCoverage,
   PiprResult,
@@ -66,10 +87,17 @@ export type {
   ChangeRequestAction,
   ChecksOptions,
   DurationInput,
+  ModelApiKey,
   ModelOptions,
   ModelProfile,
+  ModelRef,
   ModelThinkingLevel,
   PiprConfigOptions,
+  ProviderApi,
+  ProviderModelCost,
+  ProviderModelOptions,
+  ProviderOptions,
+  ProviderProfile,
   PublicationOptions,
   RepositoryPermission,
   SecretOptions,
@@ -79,11 +107,13 @@ export { modelThinkingLevels } from "./types/config.js";
 export type {
   ChangedFile,
   CommentableRange,
+  DiffContext,
   DiffHunk,
   DiffManifest,
   DiffManifestFile,
   DiffManifestLimits,
   DiffManifestOptions,
+  DiffSummary,
   FileStatus,
   PathFilter,
   RangeKind,
@@ -111,40 +141,47 @@ export type {
 export type {
   ChangeRequestContext,
   ChangeRequestInfo,
-  ChangeRequestRegistrationOptions,
+  CheckGateOptions,
+  CheckGateResult,
   CheckHandle,
   CommandContext,
   CommandOptions,
   CommandRegistrationOptions,
+  CommandTrigger,
   CommentValue,
-  DefaultReviewInput,
-  DefaultReviewSummaryInput,
-  DefaultReviewSummaryManifest,
   DroppedReviewFinding,
   PiprBuilder,
   PiprPlugin,
   PiRunner,
+  PiRunOptions,
+  PiRunOutputs,
+  PiRunRequest,
   PlatformInfo,
   PluginToolDefinition,
   PriorInlineFinding,
   PriorReview,
   RepositoryInfo,
   ReviewCommentContext,
-  ReviewEntrypoints,
-  ReviewInstructions,
-  ReviewRecipeOptions,
+  ReviewFindingsInput,
+  ReviewOptions,
+  ReviewRenderInput,
+  ReviewSummaryInput,
+  ReviewSummaryOptions,
+  SelectedReviewFindings,
+  SelectFindingsOptions,
   Task,
   TaskCheckOptions,
   TaskContext,
   TaskDefinition,
   TaskHandler,
+  TaskTriggers,
   ToolRunOptions,
   ValidatedReviewFindings,
   ValidateFindingsOptions,
 } from "./types/task.js";
 export {
   defaultReviewActions,
-  defaultReviewEntrypoints,
+  defaultReviewTriggers,
 } from "./types/task.js";
 
 export { z };

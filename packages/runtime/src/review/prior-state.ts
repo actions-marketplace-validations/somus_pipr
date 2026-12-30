@@ -1,23 +1,14 @@
-import { Buffer } from "node:buffer";
-import type { ReviewFinding } from "@usepipr/sdk";
-import { defaultMaxStoredFindings } from "@usepipr/sdk/internal";
-import { firstNonEmptyLine } from "../commands/grammar.js";
-import { findingIdSchema, priorReviewStateSchema } from "../publication/schemas.js";
+import type { FindingOutcomeKind, ReviewFinding } from "@usepipr/sdk";
+import { normalizeFindingAttribution } from "@usepipr/sdk/internal";
+import {
+  type FindingHistoryCode,
+  findingHistoryCodes,
+  findingHistoryHeadLength,
+  maxFindingHistoryEntries,
+  oldestTrimmableHistoryIndex,
+} from "../publication/schemas.js";
 import type { PriorFindingRecord, PriorReviewState, ReviewStats } from "../publication/types.js";
 import { accumulateReviewStats } from "./review-stats.js";
-
-export { findingIdSchema, priorReviewStateSchema };
-
-export const mainCommentMarker = "pipr:main-comment";
-const inlineFindingMarkerPrefix = "pipr:finding";
-const resolvedFindingMarkerPrefix = "pipr:resolved";
-const verifierResponseMarkerPrefix = "pipr:verifier-response";
-
-export type FindingMarkerRecord = {
-  id: string;
-  head: string;
-  marker: string;
-};
 
 type BuildFindingRecordOptions = {
   finding: ReviewFinding;
@@ -82,7 +73,7 @@ export function buildPriorReviewState(options: {
   addHistoricalFindings(nextFindings, priorFindings.values());
 
   return {
-    version: 1,
+    version: 2,
     reviewedHeadSha: options.reviewedHeadSha,
     selectedTasks: options.selectedTasks,
     findings: [...nextFindings.values()],
@@ -105,6 +96,116 @@ function buildFindingRecord(options: BuildFindingRecordOptions): PriorFindingRec
     startLine: options.finding.startLine,
     endLine: options.finding.endLine,
     ...findingHistory(prior, options.reviewedHeadSha),
+    ...findingOutcomeFields(prior),
+  };
+}
+
+function findingOutcomeFields(
+  prior: PriorFindingRecord | undefined,
+): Pick<PriorFindingRecord, "f" | "a" | "m" | "h"> {
+  return {
+    ...(prior?.f ? { f: prior.f } : {}),
+    ...(prior?.a ? { a: prior.a } : {}),
+    ...(prior?.m ? { m: prior.m } : {}),
+    ...(prior?.h ? { h: prior.h } : {}),
+  };
+}
+
+/** Agent, model, and facets stored with a finding, or undefined when none were stored. */
+export function priorFindingAttribution(
+  record: PriorFindingRecord | undefined,
+): FindingHistoryAttribution | undefined {
+  if (!record || (!record.a && !record.m && !record.f)) return undefined;
+  return {
+    ...(record.a ? { agent: record.a } : {}),
+    ...(record.m ? { model: record.m } : {}),
+    facets: { ...record.f },
+  };
+}
+
+type FindingHistoryAttribution = {
+  agent?: string;
+  model?: string;
+  facets: Record<string, string>;
+};
+
+/** One Finding Outcome to keep in the finding's review state history. */
+export type FindingHistoryUpdate = {
+  findingId: string;
+  kind: FindingOutcomeKind;
+  headSha: string;
+  attribution?: FindingHistoryAttribution;
+};
+
+/**
+ * Appends outcomes to the history of stored findings and refreshes their agent, model, and
+ * facets. Kinds without a history code only refresh attribution; repeated `[code, head]` entries
+ * are kept once, and each history keeps its newest entries within the bound.
+ */
+export function recordFindingOutcomeHistory(
+  state: PriorReviewState,
+  updates: readonly FindingHistoryUpdate[],
+): PriorReviewState {
+  const updatesById = new Map<string, FindingHistoryUpdate[]>();
+  for (const update of updates) {
+    updatesById.set(update.findingId, [...(updatesById.get(update.findingId) ?? []), update]);
+  }
+  return {
+    ...state,
+    findings: state.findings.map((record) =>
+      (updatesById.get(record.id) ?? []).reduce(withFindingOutcome, record),
+    ),
+  };
+}
+
+/** Whether the finding's history holds `kind`, at `headSha` when given. */
+export function findingHistoryHas(
+  record: PriorFindingRecord,
+  kind: keyof typeof findingHistoryCodes,
+  headSha?: string,
+): boolean {
+  const code = findingHistoryCodes[kind];
+  const head = headSha?.slice(0, findingHistoryHeadLength);
+  return (record.h ?? []).some(
+    ([entryCode, entryHead]) => entryCode === code && (head === undefined || entryHead === head),
+  );
+}
+
+function withFindingOutcome(
+  record: PriorFindingRecord,
+  update: FindingHistoryUpdate,
+): PriorFindingRecord {
+  const attributed = update.attribution ? withAttribution(record, update.attribution) : record;
+  const code = historyCode(update.kind);
+  if (!code) return attributed;
+  const head = update.headSha.slice(0, findingHistoryHeadLength);
+  if (attributed.h?.some(([entryCode, entryHead]) => entryCode === code && entryHead === head)) {
+    return attributed;
+  }
+  const history: NonNullable<PriorFindingRecord["h"]> = [...(attributed.h ?? []), [code, head]];
+  while (history.length > maxFindingHistoryEntries) {
+    history.splice(oldestTrimmableHistoryIndex(history), 1);
+  }
+  return { ...attributed, h: history };
+}
+
+function historyCode(kind: FindingOutcomeKind): FindingHistoryCode | undefined {
+  return kind in findingHistoryCodes
+    ? findingHistoryCodes[kind as keyof typeof findingHistoryCodes]
+    : undefined;
+}
+
+function withAttribution(
+  record: PriorFindingRecord,
+  attribution: FindingHistoryAttribution,
+): PriorFindingRecord {
+  const { f: _f, a: _a, m: _m, ...rest } = record;
+  const { agent, model, facets } = normalizeFindingAttribution(attribution);
+  return {
+    ...rest,
+    ...(Object.keys(facets).length > 0 ? { f: facets } : {}),
+    ...(agent ? { a: agent } : {}),
+    ...(model ? { m: model } : {}),
   };
 }
 
@@ -263,115 +364,6 @@ function findingFingerprintKey(
   return `${path}\0${anchorFingerprint}\0${issueFingerprint}`;
 }
 
-export function renderMainCommentMarker(options: {
-  marker: string;
-  changeNumber: number;
-  reviewState: PriorReviewState;
-  maxStoredFindings?: number;
-}): string {
-  return `<!-- ${options.marker} change=${options.changeNumber} version=1 state=${encodeReviewState(
-    {
-      ...options.reviewState,
-      findings: options.reviewState.findings.slice(
-        0,
-        options.maxStoredFindings ?? defaultMaxStoredFindings,
-      ),
-    },
-  )} -->`;
-}
-
-export function extractPriorReviewState(
-  body: string | null | undefined,
-  changeNumber: number,
-  marker = mainCommentMarker,
-): PriorReviewState | undefined {
-  const parsed = parseMainCommentMarker(body ? firstNonEmptyLine(body) : undefined);
-  if (!parsed || parsed.marker !== marker || parsed.changeNumber !== changeNumber) {
-    return undefined;
-  }
-  return parsed.state;
-}
-
-function parseMainCommentMarker(
-  line: string | undefined,
-): { marker: string; changeNumber: number; state: PriorReviewState } | undefined {
-  const identity = parseMainCommentIdentity(line);
-  if (!identity) {
-    return undefined;
-  }
-  const state = decodeReviewState(identity.attrs.state);
-  if (!state) {
-    return undefined;
-  }
-  return { marker: identity.marker, changeNumber: identity.changeNumber, state };
-}
-
-export function parseMainCommentIdentity(
-  line: string | undefined,
-): { marker: string; changeNumber: number; attrs: Record<string, string> } | undefined {
-  const parsed = parsePiprMarker(line);
-  if (!parsed) {
-    return undefined;
-  }
-  const changeNumber = Number(parsed.attrs.change);
-  if (!Number.isInteger(changeNumber) || changeNumber <= 0 || parsed.attrs.version !== "1") {
-    return undefined;
-  }
-  return { marker: parsed.name, changeNumber, attrs: parsed.attrs };
-}
-
-export function inlineFindingMarker(findingId: string, reviewedHeadSha: string): string {
-  return `${inlineFindingMarkerPrefix}:${findingId}:${reviewedHeadSha}`;
-}
-
-export function renderInlineFindingMarker(findingId: string, reviewedHeadSha: string): string {
-  return `<!-- ${inlineFindingMarkerPrefix} id=${findingId} head=${reviewedHeadSha} -->`;
-}
-
-export function renderResolvedFindingMarker(findingId: string, reviewedHeadSha: string): string {
-  return `<!-- ${resolvedFindingMarkerPrefix} id=${findingId} head=${reviewedHeadSha} -->`;
-}
-
-export function renderVerifierResponseMarker(findingId: string, responseKey: string): string {
-  return `<!-- ${verifierResponseMarkerPrefix} id=${findingId} key=${responseKey} -->`;
-}
-
-export function extractInlineFindingMarkerRecords(commentBodies: string[]): FindingMarkerRecord[] {
-  return extractMarkerRecords(commentBodies, inlineFindingMarkerPrefix);
-}
-
-export function extractInlineFindingMarkers(commentBodies: string[]): Set<string> {
-  return new Set(extractInlineFindingMarkerRecords(commentBodies).map((record) => record.marker));
-}
-
-export function extractResolvedFindingMarkerRecords(
-  commentBodies: string[],
-): FindingMarkerRecord[] {
-  return extractMarkerRecords(commentBodies, resolvedFindingMarkerPrefix);
-}
-
-export function applyResolvedFindingMarkers(
-  state: PriorReviewState,
-  commentBodies: string[],
-): PriorReviewState {
-  const resolvedMarkers = new Set(
-    extractResolvedFindingMarkerRecords(commentBodies).map(
-      (record) => `${record.id}:${record.head}`,
-    ),
-  );
-  return {
-    ...state,
-    findings: state.findings.map((finding) => ({
-      ...finding,
-      status:
-        finding.lastCommentedHeadSha &&
-        resolvedMarkers.has(`${finding.id}:${finding.lastCommentedHeadSha}`)
-          ? "resolved"
-          : finding.status,
-    })),
-  };
-}
-
 export function applyNativeThreadResolutions(
   state: PriorReviewState,
   resolutions: Array<{
@@ -400,44 +392,8 @@ export function applyNativeThreadResolutions(
   };
 }
 
-export function extractVerifierResponseMarkers(commentBodies: string[]): Set<string> {
-  return new Set(
-    extractMarkerRecords(commentBodies, verifierResponseMarkerPrefix).map(
-      (record) => record.marker,
-    ),
-  );
-}
-
-export function isPiprThreadActionReplyBody(body: string | null | undefined): boolean {
-  const parsed = parsePiprMarker(body ? firstNonEmptyLine(body) : undefined);
-  return (
-    parsed?.name === resolvedFindingMarkerPrefix || parsed?.name === verifierResponseMarkerPrefix
-  );
-}
-
-export function applyInlineFindingMarkers(
-  state: PriorReviewState,
-  commentBodies: string[],
-): PriorReviewState {
-  const markerById = new Map<string, string>();
-  for (const marker of extractInlineFindingMarkers(commentBodies)) {
-    const [, , findingId, headSha] = marker.split(":");
-    if (findingId && headSha) {
-      markerById.set(findingId, headSha);
-    }
-  }
-  return {
-    ...state,
-    findings: state.findings.map((finding) => {
-      const headSha = markerById.get(finding.id);
-      const { lastCommentedHeadSha: _lastCommentedHeadSha, ...rest } = finding;
-      return headSha ? { ...rest, lastCommentedHeadSha: headSha } : rest;
-    }),
-  };
-}
-
-export function findingIdFor(finding: ReviewFinding, state?: PriorReviewState): string {
-  const matched = state ? matchFindingRecord(state, finding) : undefined;
+/** Returns the matched prior record's id, or the deterministic id for a new finding. */
+export function findingIdFor(finding: ReviewFinding, matched?: PriorFindingRecord): string {
   return matched?.id ?? newFindingId(finding);
 }
 
@@ -498,94 +454,17 @@ function findingOverlapsRecord(finding: ReviewFinding, record: PriorFindingRecor
 }
 
 function newFindingId(finding: ReviewFinding): string {
-  return `fnd_${hashParts([
+  return `fnd_${findingContentHash(finding)}`;
+}
+
+/** Hash of a finding's location and body; prefixed with `fnd_` it is the deterministic finding id. */
+export function findingContentHash(finding: ReviewFinding): string {
+  const basis = [
     finding.path,
     finding.rangeId,
     finding.side,
     `${finding.startLine}-${finding.endLine}`,
     finding.body,
-  ])}`;
-}
-
-function parseFindingHeadMarker(
-  comment: string | undefined,
-  prefix: string,
-): FindingMarkerRecord | undefined {
-  const parsed = parsePiprMarker(comment);
-  if (!parsed || parsed.name !== prefix) {
-    return undefined;
-  }
-  const id = parsed.attrs.id;
-  const head = parsed.attrs.head ?? parsed.attrs.key;
-  if (!id || !head || !findingIdSchema.safeParse(id).success) {
-    return undefined;
-  }
-  return {
-    id,
-    head,
-    marker:
-      prefix === inlineFindingMarkerPrefix
-        ? inlineFindingMarker(id, head)
-        : prefix === resolvedFindingMarkerPrefix
-          ? `${resolvedFindingMarkerPrefix}:${id}:${head}`
-          : `${verifierResponseMarkerPrefix}:${id}:${head}`,
-  };
-}
-
-function extractMarkerRecords(commentBodies: string[], prefix: string): FindingMarkerRecord[] {
-  return commentBodies.flatMap((body) =>
-    [parseFindingHeadMarker(firstNonEmptyLine(body), prefix)].filter(
-      (marker): marker is FindingMarkerRecord => marker !== undefined,
-    ),
-  );
-}
-
-function encodeReviewState(state: PriorReviewState): string {
-  return Buffer.from(JSON.stringify(state)).toString("base64url");
-}
-
-function decodeReviewState(value: string | undefined): PriorReviewState | undefined {
-  if (!value) {
-    return undefined;
-  }
-  try {
-    return priorReviewStateSchema.parse(
-      JSON.parse(Buffer.from(value, "base64url").toString("utf8")),
-    );
-  } catch {
-    return undefined;
-  }
-}
-
-function parsePiprMarker(
-  line: string | undefined,
-): { name: string; attrs: Record<string, string> } | undefined {
-  if (!line) {
-    return undefined;
-  }
-  const match = /^<!--\s*(?<name>pipr:[A-Za-z0-9:_-]+)(?<attrs>.*?)\s*-->$/.exec(line.trim());
-  const name = match?.groups?.name;
-  if (!name) {
-    return undefined;
-  }
-  return { name, attrs: parseAttrs(match.groups?.attrs ?? "") };
-}
-
-function parseAttrs(input: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
-  for (const token of input.trim().split(/\s+/)) {
-    if (!token) {
-      continue;
-    }
-    const index = token.indexOf("=");
-    if (index <= 0) {
-      continue;
-    }
-    attrs[token.slice(0, index)] = token.slice(index + 1);
-  }
-  return attrs;
-}
-
-function hashParts(parts: string[]): string {
-  return new Bun.CryptoHasher("sha256").update(parts.join("\n")).digest("hex").slice(0, 16);
+  ].join("\n");
+  return new Bun.CryptoHasher("sha256").update(basis).digest("hex").slice(0, 16);
 }

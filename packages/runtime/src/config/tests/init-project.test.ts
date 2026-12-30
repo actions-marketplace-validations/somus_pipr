@@ -79,7 +79,7 @@ describe("initOfficialMinimalProject: project scaffolding and safety", () => {
     );
     expect(await Bun.file(path.join(rootDir, ".pipr", ".gitignore")).text()).toBe("node_modules\n");
     const workflow = await Bun.file(path.join(rootDir, ".github", "workflows", "pipr.yml")).text();
-    expect(workflow).toContain("uses: somus/pipr@v0.8.0"); // x-release-please-version
+    expect(workflow).toContain("uses: somus/pipr@v0.9.1"); // x-release-please-version
     expect(workflow).toContain("actions/cache@v4");
     expect(workflow).toContain("actions/upload-artifact@v6");
     expect(workflow).toContain("vars.PIPR_RUN_AGE_RECIPIENTS");
@@ -116,7 +116,6 @@ describe("initOfficialMinimalProject: project scaffolding and safety", () => {
         "tsconfig.json",
       ]),
     );
-    expect(project.kind).toBe("typescript");
     expect(project.settings.config.defaultProvider).toBe("deepseek/deepseek-v4-pro");
     expect(project.settings.config.publication.maxInlineComments).toBe(5);
     expect(configTs).toContain('timeout: "10m"');
@@ -135,7 +134,7 @@ describe("initOfficialMinimalProject: project scaffolding and safety", () => {
       ]),
     );
     expect(await fileExists(path.join(rootDir, ".github", "workflows", "pipr.yml"))).toBe(false);
-    expect(project.kind).toBe("typescript");
+    expect(project.settings.source).toBe(".pipr/config.ts");
   });
 
   it("can initialize a minimal single-file config without package.json", async () => {
@@ -241,7 +240,7 @@ describe("initOfficialMinimalProject: project scaffolding and safety", () => {
 
     expect(result.overwritten).toEqual([path.join(".github", "workflows", "pipr.yml")]);
     expect(await Bun.file(path.join(rootDir, ".github", "workflows", "pipr.yml")).text()).toContain(
-      "uses: somus/pipr@v0.8.0", // x-release-please-version
+      "uses: somus/pipr@v0.9.1", // x-release-please-version
     );
   });
 
@@ -271,7 +270,7 @@ describe("initOfficialMinimalProject: project scaffolding and safety", () => {
 
     expect(result.created).toContain(".gitlab-ci.yml");
     expect(result.created).toContain("gitlab.pipr.env.example");
-    expect(pipeline).toContain("ghcr.io/somus/pipr:v0.8.0"); // x-release-please-version
+    expect(pipeline).toContain("ghcr.io/somus/pipr:v0.9.1"); // x-release-please-version
     expect(pipeline).toContain("pipr host-run --host gitlab --config-dir config/pipr");
     expect(pipeline).toContain('PIPR_CODE_HOST: "gitlab"');
     expect(pipeline).toContain('GIT_DEPTH: "0"');
@@ -352,7 +351,7 @@ describe("initOfficialMinimalProject: project scaffolding and safety", () => {
       expect(workflow).toContain("pull_request_target:");
       expect(workflow).not.toContain("\n  pull_request:\n");
       expect(workflow).not.toContain("pull_request_review_comment:");
-      expect(workflow).toContain("ghcr.io/somus/pipr:v0.8.0"); // x-release-please-version
+      expect(workflow).toContain("ghcr.io/somus/pipr:v0.9.1"); // x-release-please-version
       expect(workflow).toContain(adapter === "gitea" ? "GITEA_TOKEN:" : "FORGEJO_TOKEN:");
       expect(workflow).toContain(
         adapter === "gitea"

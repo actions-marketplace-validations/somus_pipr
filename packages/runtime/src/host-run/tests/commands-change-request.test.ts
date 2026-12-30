@@ -5,8 +5,11 @@ import path from "node:path";
 import { parseRunBundleManifest } from "@usepipr/sdk";
 import { runGit as runGitCommand } from "../../diff/git.js";
 import { createGitHubHostAdapter } from "../../hosts/github/adapter.js";
+import { extractPriorReviewState } from "../../review/comment-markers.js";
+import type { RuntimeLogSink } from "../../shared/logging.js";
 import { runtimeVersion } from "../../shared/version.js";
 import { memoryRuntimeLogSink } from "../../tests/helpers/runtime-log-sink.js";
+import type { HostRunFindingEvents } from "../types.js";
 import type { FakeCheckRuns } from "./commands-fixtures.js";
 import {
   clearGitConfigEnv,
@@ -16,6 +19,7 @@ import {
   expectReviewRanAtHead,
   explicitModelIdConfigTs,
   failingGitHubPublishingClient,
+  fakeGitHubClient,
   fakeGitHubPublicationClient,
   maliciousHeadConfigTs,
   multiTaskCheckConfigTs,
@@ -25,14 +29,15 @@ import {
   removeWorkspace,
   restoreEnv,
   restoreGitConfigEnv,
+  reviewCommentEnv,
   reviewConfigTs,
   runPullRequestAction,
   runTestHostCommand,
   snapshotGitConfigEnv,
-  writeFailingPiExecutable,
-  writePiExecutable,
-  writeProviderAuthenticationFailurePiExecutable,
+  writeFailingPiOutput,
+  writeProviderAuthenticationFailureOutput,
   writePullRequestEvent,
+  writeReviewCommentEvent,
 } from "./commands-fixtures.js";
 
 const runBundleRecipient = "age1cy0su9fwf3gf9mw868g5yut09p6nytfmmnktexz2ya5uqg9vl9sss4euqm";
@@ -59,7 +64,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
           PIPR_RUN_STORE_DIR: traceDirectory,
         },
         githubPublicationClient: fakeGitHubPublicationClient(workspace),
-        piExecutable: workspace.piExecutable,
+        piProviderModule: workspace.pi.providerModule,
         onRunBundleFinalized(bundle) {
           finalized.push(bundle);
         },
@@ -122,6 +127,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
         FORGEJO_ACTIONS: "true",
         FORGEJO_RUN_ID: "201",
         FORGEJO_JOB: "review",
+        FORGEJO_REPOSITORY: "local/pipr",
         FORGEJO_SERVER_URL: "https://codeberg.org",
       },
       expectedProvider: {
@@ -153,7 +159,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
           }),
           id: testCase.host,
         },
-        piExecutable: workspace.piExecutable,
+        piProviderModule: workspace.pi.providerModule,
         onRunBundleFinalized(bundle) {
           finalized.push(bundle);
         },
@@ -196,10 +202,77 @@ describe("runHostRunCommand pull_request dispatch", () => {
           PIPR_RUN_STORE_DIR: traceDirectory,
         },
         githubPublicationClient: fakeGitHubPublicationClient(workspace),
-        piExecutable: workspace.piExecutable,
+        piProviderModule: workspace.pi.providerModule,
       });
 
       await expect(readdir(traceDirectory)).rejects.toThrow();
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+
+  it("downgrades native-CI diagnostic capture to metadata without age recipients", async () => {
+    const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
+    const logs = memoryRuntimeLogSink();
+    let bundleDirectory: string | undefined;
+    try {
+      const eventPath = path.join(workspace.rootDir, "event.json");
+      await writePullRequestEvent(eventPath, workspace);
+      await runTestHostCommand({
+        rootDir: workspace.rootDir,
+        configDir: ".pipr",
+        eventPath,
+        dryRun: false,
+        env: {
+          ...pullRequestEnv(workspace.rootDir, eventPath),
+          GITHUB_ACTIONS: "true",
+          PIPR_RUN_CAPTURE: "diagnostic",
+        },
+        githubPublicationClient: fakeGitHubPublicationClient(workspace),
+        piProviderModule: workspace.pi.providerModule,
+        logSink: logs.logSink,
+        onRunBundleFinalized(bundle) {
+          bundleDirectory = bundle.directory;
+        },
+      });
+
+      if (!bundleDirectory) throw new Error("Expected a finalized Run Bundle");
+      const manifest = parseRunBundleManifest(
+        JSON.parse(await readFile(path.join(bundleDirectory, "run.json"), "utf8")),
+      );
+      expect(manifest.capture.mode).toBe("metadata");
+      expect(
+        manifest.artifacts.filter((artifact) => /prompt-|output-/.test(artifact.path)),
+      ).toEqual([]);
+      expect(logs.records).toContainEqual(
+        expect.objectContaining({
+          level: "warning",
+          event: "run capture protection unavailable",
+          fields: { status: "recipients-missing" },
+        }),
+      );
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+
+  it("rejects an unknown PIPR_RUN_CAPTURE mode", async () => {
+    const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
+    try {
+      const eventPath = path.join(workspace.rootDir, "event.json");
+      await writePullRequestEvent(eventPath, workspace);
+      await expect(
+        runTestHostCommand({
+          rootDir: workspace.rootDir,
+          configDir: ".pipr",
+          eventPath,
+          dryRun: false,
+          env: { ...pullRequestEnv(workspace.rootDir, eventPath), PIPR_RUN_CAPTURE: "bogus" },
+          githubPublicationClient: fakeGitHubPublicationClient(workspace),
+          piProviderModule: workspace.pi.providerModule,
+        }),
+      ).rejects.toThrow("PIPR_RUN_CAPTURE must be off, metadata, or diagnostic");
+      await expectPiNotCalled(workspace);
     } finally {
       await removeWorkspace(workspace.rootDir);
     }
@@ -224,7 +297,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
           PIPR_RUN_STORE_DIR: traceDirectory,
         },
         githubPublicationClient: fakeGitHubPublicationClient(workspace),
-        piExecutable: workspace.piExecutable,
+        piProviderModule: workspace.pi.providerModule,
         onRunBundleFinalized(bundle) {
           bundleDirectory = bundle.directory;
         },
@@ -247,6 +320,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
           "pipr.review.validate",
           "pipr.publish.review_progress",
           "pipr.publish.review",
+          "gen_ai.invoke_agent",
           "gen_ai.chat",
           "pipr.agent.attempt_resources",
           "pipr.run",
@@ -279,7 +353,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
           PIPR_RUN_STORE_DIR: traceDirectory,
         },
         githubPublicationClient: fakeGitHubPublicationClient(workspace),
-        piExecutable: workspace.piExecutable,
+        piProviderModule: workspace.pi.providerModule,
         onRunBundleFinalized(bundle) {
           bundleDirectory = bundle.directory;
         },
@@ -299,57 +373,25 @@ describe("runHostRunCommand pull_request dispatch", () => {
         "Review scope: changed",
       );
       expect(output && (await readFile(path.join(bundleDirectory, output.path), "utf8"))).toBe(
-        '{"summary":{"body":"No findings."},"inlineFindings":[]}\n',
+        '{"summary":{"body":"No findings."},"inlineFindings":[]}',
       );
     } finally {
       await removeWorkspace(workspace.rootDir);
     }
   });
 
-  it("records tool timing and first response without retaining Pi event payloads", async () => {
+  it("records tool timing and first response, keeping Pi payloads only in the conversation", async () => {
     const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
     const traceDirectory = path.join(workspace.rootDir, "traces");
     let bundleDirectory: string | undefined;
     try {
-      await writePiExecutable(
-        workspace.piExecutable,
-        [
-          JSON.stringify({
-            type: "tool_execution_start",
-            toolCallId: "tool-1",
-            toolName: "grep",
-            args: { query: "do-not-store" },
-          }),
-          JSON.stringify({
-            type: "tool_execution_end",
-            toolCallId: "tool-1",
-            toolName: "grep",
-            result: "do-not-store",
-          }),
-          JSON.stringify({
-            type: "auto_retry_start",
-            attempt: 1,
-            maxAttempts: 3,
-            delayMs: 2_000,
-            errorMessage: "do-not-store",
-          }),
-          JSON.stringify({ type: "auto_retry_end", success: true, attempt: 2 }),
-          JSON.stringify({
-            type: "message_end",
-            message: {
-              role: "assistant",
-              model: "deepseek-reasoner",
-              content: [
-                {
-                  type: "text",
-                  text: '{"summary":{"body":"No findings."},"inlineFindings":[]}',
-                },
-              ],
-              usage: { input: 10, output: 4, cost: { total: 0.001 } },
-            },
-          }),
-        ].join("\n"),
-      );
+      await workspace.pi.script({
+        responses: [
+          { toolCalls: [{ name: "grep", args: { pattern: "do-not-store" } }] },
+          { error: "503 service unavailable do-not-store" },
+          { text: '{"summary":{"body":"No findings."},"inlineFindings":[]}' },
+        ],
+      });
       const eventPath = path.join(workspace.rootDir, "event.json");
       await writePullRequestEvent(eventPath, workspace);
       await runTestHostCommand({
@@ -364,7 +406,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
           PIPR_RUN_STORE_DIR: traceDirectory,
         },
         githubPublicationClient: fakeGitHubPublicationClient(workspace),
-        piExecutable: workspace.piExecutable,
+        piProviderModule: workspace.pi.providerModule,
         onRunBundleFinalized(bundle) {
           bundleDirectory = bundle.directory;
         },
@@ -389,21 +431,22 @@ describe("runHostRunCommand pull_request dispatch", () => {
           }),
           expect.objectContaining({
             name: "pipr.agent.retry",
-            attributes: expect.objectContaining({ "pipr.retry.backoff_ms": 2_000 }),
+            attributes: expect.objectContaining({ "pipr.retry.backoff_ms": expect.any(Number) }),
           }),
           expect.objectContaining({ name: "gen_ai.time_to_first_token" }),
         ]),
       );
-      const bundleText = (
-        await Promise.all(
-          (
-            await readdir(bundleDirectory, { recursive: true, withFileTypes: true })
-          )
-            .filter((entry) => entry.isFile())
-            .map((entry) => readFile(path.join(entry.parentPath, entry.name), "utf8")),
-        )
-      ).join("\n");
-      expect(bundleText).not.toContain("do-not-store");
+      const files = (await readdir(bundleDirectory, { recursive: true, withFileTypes: true }))
+        .filter((entry) => entry.isFile())
+        .map((entry) => path.join(entry.parentPath, entry.name));
+      const conversations = files.filter((file) => path.basename(file).startsWith("conversation-"));
+      const readAll = async (paths: string[]) =>
+        (await Promise.all(paths.map((file) => readFile(file, "utf8")))).join("\n");
+      expect(conversations.length).toBeGreaterThan(0);
+      expect(await readAll(conversations)).toContain("do-not-store");
+      expect(await readAll(files.filter((file) => !conversations.includes(file)))).not.toContain(
+        "do-not-store",
+      );
     } finally {
       await removeWorkspace(workspace.rootDir);
     }
@@ -431,7 +474,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
           RUNNER_TEMP: gitConfigDir,
         },
         githubPublicationClient: failingGitHubPublishingClient(),
-        piExecutable: workspace.piExecutable,
+        piProviderModule: workspace.pi.providerModule,
       });
 
       expect(result).toMatchObject({ kind: "dry-run" });
@@ -471,7 +514,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
         dryRun: true,
         env: pullRequestEnv(workspace.rootDir, eventPath),
         githubPublicationClient: failingGitHubPublishingClient(),
-        piExecutable: workspace.piExecutable,
+        piProviderModule: workspace.pi.providerModule,
       });
 
       expect(result).toMatchObject({ kind: "dry-run" });
@@ -651,7 +694,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
       return result;
     };
     try {
-      await writeFailingPiExecutable(workspace.piExecutable);
+      await writeFailingPiOutput(workspace);
       await expect(
         runPullRequestAction(workspace, { githubPublicationClient: client }),
       ).resolves.toMatchObject({
@@ -673,12 +716,12 @@ describe("runHostRunCommand pull_request dispatch", () => {
     const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
     const publication = recordingCommandPublicationClient(workspace);
     try {
-      await writeFailingPiExecutable(workspace.piExecutable);
+      await writeFailingPiOutput(workspace);
       await expect(
         runPullRequestAction(workspace, {
           githubPublicationClient: publication.client,
         }),
-      ).rejects.toThrow("Pi agent failed with exit 42");
+      ).rejects.toThrow("Pi agent failed (model_error)");
 
       const failed = publication.writes.updated.at(-1) ?? publication.writes.created.at(-1) ?? "";
       expect(failed).toContain("state=failed");
@@ -686,7 +729,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
       expect(failed).toContain(
         "**Failed work:** Task <code>review</code> · Reviewer <code>reviewer</code>",
       );
-      expect(failed).toContain("Pi agent failed with exit 42");
+      expect(failed).toContain(String.raw`Pi agent failed (model\_error)`);
       expect(failed).not.toContain("provider-key");
       expect(failed).toContain(
         "[Open workflow to rerun failed jobs](<https://github.com/local/pipr/actions/runs/123>)",
@@ -701,12 +744,12 @@ describe("runHostRunCommand pull_request dispatch", () => {
     const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
     const publication = recordingCommandPublicationClient(workspace);
     try {
-      await writeProviderAuthenticationFailurePiExecutable(workspace.piExecutable);
+      await writeProviderAuthenticationFailureOutput(workspace);
       await expect(
         runPullRequestAction(workspace, {
           githubPublicationClient: publication.client,
         }),
-      ).rejects.toThrow("Pi agent failed with exit 42");
+      ).rejects.toThrow("Pi agent failed (model_error)");
 
       const failed = publication.writes.updated.at(-1) ?? publication.writes.created.at(-1) ?? "";
       expect(failed).toContain("**Reason:** deepseek authentication failed.");
@@ -792,7 +835,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
             PIPR_RUN_STORE_DIR: traceDirectory,
           },
           githubPublicationClient: client,
-          piExecutable: workspace.piExecutable,
+          piProviderModule: workspace.pi.providerModule,
         }),
       ).rejects.toThrow("provider publication failed");
 
@@ -837,9 +880,9 @@ describe("runHostRunCommand pull_request dispatch", () => {
             PIPR_RUN_STORE_DIR: traceDirectory,
           },
           githubPublicationClient: client,
-          piExecutable: workspace.piExecutable,
+          piProviderModule: workspace.pi.providerModule,
         }),
-      ).rejects.toThrow("Change request head changed");
+      ).rejects.toThrow("change request head changed");
 
       const [executionId] = await readdir(traceDirectory);
       const manifest = parseRunBundleManifest(
@@ -906,7 +949,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
     });
     try {
       await expect(runPullRequestAction(workspace)).rejects.toThrow(
-        "does not declare apiKey and requires a Pi agent directory",
+        "does not declare apiKey and requires a Pi auth file",
       );
       await expectPiNotCalled(workspace);
     } finally {
@@ -1129,27 +1172,24 @@ describe("runHostRunCommand pull_request dispatch", () => {
     }
   });
 
-  it("logs host run, event, config, diff, task, Pi, and publication breadcrumbs", async () => {
+  it("logs the trusted config and publication result as notices", async () => {
     const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
     const logs = memoryRuntimeLogSink();
     try {
       const result = await runPullRequestAction(workspace, { logSink: logs.logSink });
 
       expect(result).toMatchObject({ kind: "review" });
-      const output = logs.messages.join("\n");
-      expect(output).toContain('"event":"host run start"');
-      expect(output).toContain('"eventName":"pull_request"');
-      expect(output).toContain('"platform":"github"');
-      expect(output).toContain('"event":"trusted config"');
-      expect(output).toContain('"event":"diff manifest"');
-      expect(output).toContain('"event":"task start"');
-      expect(output).toContain('"task":"review"');
-      expect(output).toContain('"event":"pi start"');
-      expect(output).toContain('"event":"pi run"');
-      expect(output).toContain('"event":"publication result"');
+      expect(logs.records).toContainEqual(
+        expect.objectContaining({
+          level: "notice",
+          event: "trusted config",
+          fields: expect.objectContaining({
+            source: ".pipr/config.ts",
+            trustedConfigSha: workspace.baseSha.slice(0, 12),
+          }),
+        }),
+      );
       expect(logs.notices.join("\n")).toContain('"event":"publication result"');
-      expect(logs.groups).toContain("pipr host run");
-      expect(logs.groups).toContain("publish review");
     } finally {
       await removeWorkspace(workspace.rootDir);
     }
@@ -1216,7 +1256,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
     const traceDirectory = path.join(workspace.rootDir, "traces");
     const finalized: Array<{ executionId: string; outcome: string }> = [];
     try {
-      await writeFailingPiExecutable(workspace.piExecutable);
+      await writeFailingPiOutput(workspace);
       const eventPath = path.join(workspace.rootDir, "event.json");
       await writePullRequestEvent(eventPath, workspace);
 
@@ -1232,16 +1272,16 @@ describe("runHostRunCommand pull_request dispatch", () => {
             PIPR_RUN_STORE_DIR: traceDirectory,
           },
           githubPublicationClient: fakeGitHubPublicationClient(workspace),
-          piExecutable: workspace.piExecutable,
+          piProviderModule: workspace.pi.providerModule,
           logSink: logs.logSink,
           onRunBundleFinalized(bundle) {
             finalized.push(bundle);
           },
         }),
-      ).rejects.toThrow("Pi agent failed with exit 42");
+      ).rejects.toThrow("Pi agent failed (model_error)");
 
       const output = logs.messages.join("\n");
-      expect(output).toContain('"event":"pi stderr"');
+      expect(output).toContain('"event":"pi failure"');
       expect(output).toContain("| ***");
       expect(output).toContain("| model exploded");
       expect(output).not.toContain(secret);
@@ -1270,7 +1310,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
     const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
     const secret = "super-secret-deepseek-key";
     try {
-      await writeFailingPiExecutable(workspace.piExecutable);
+      await writeFailingPiOutput(workspace);
       const eventPath = path.join(workspace.rootDir, "event.json");
       await writePullRequestEvent(eventPath, workspace);
 
@@ -1283,7 +1323,7 @@ describe("runHostRunCommand pull_request dispatch", () => {
           dryRun: false,
           env: { ...pullRequestEnv(workspace.rootDir, eventPath), DEEPSEEK_API_KEY: secret },
           githubPublicationClient: fakeGitHubPublicationClient(workspace),
-          piExecutable: workspace.piExecutable,
+          piProviderModule: workspace.pi.providerModule,
         });
       } catch (error) {
         thrown = error;
@@ -1291,10 +1331,95 @@ describe("runHostRunCommand pull_request dispatch", () => {
 
       expect(thrown).toBeInstanceOf(Error);
       const message = thrown instanceof Error ? thrown.message : String(thrown);
-      expect(message).toContain("Pi agent failed with exit 42");
+      expect(message).toContain("Pi agent failed (model_error)");
       expect(message).toContain("| ***");
       expect(message).toContain("| model exploded");
       expect(message).not.toContain(secret);
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+});
+
+describe("runHostRunCommand provider credentials", () => {
+  const deepseekModel =
+    'pipr.model("deepseek/deepseek-reasoner", { apiKey: pipr.secret({ name: "DEEPSEEK_API_KEY" }), thinking: "high" })';
+
+  async function runWithProviderEnv(
+    model: string,
+    providerEnv: NodeJS.ProcessEnv,
+    options: { failWith?: string; logSink?: RuntimeLogSink } = {},
+  ) {
+    const workspace = await createCommandWorkspace({
+      baseConfigTs: reviewConfigTs().replace(deepseekModel, model),
+      checkoutBaseBeforeRun: true,
+    });
+    await workspace.pi.script({
+      models: ["amazon-bedrock/claude-test", "deepseek/deepseek-reasoner"],
+      responses: [
+        options.failWith
+          ? { error: options.failWith }
+          : { text: '{"summary":{"body":"No findings."},"inlineFindings":[]}' },
+      ],
+    });
+    const eventPath = path.join(workspace.rootDir, "event.json");
+    await writePullRequestEvent(eventPath, workspace);
+    const {
+      DEEPSEEK_API_KEY: _key,
+      FAST_DEEPSEEK_API_KEY: _fast,
+      ...hostEnv
+    } = pullRequestEnv(workspace.rootDir, eventPath);
+    const result = runTestHostCommand({
+      rootDir: workspace.rootDir,
+      configDir: ".pipr",
+      eventPath,
+      dryRun: false,
+      env: { ...hostEnv, ...providerEnv },
+      githubPublicationClient: fakeGitHubPublicationClient(workspace),
+      piProviderModule: workspace.pi.providerModule,
+      logSink: options.logSink,
+    });
+    return { workspace, result };
+  }
+
+  it("runs a Bedrock review with only AWS access keys", async () => {
+    const { workspace, result } = await runWithProviderEnv(
+      'pipr.model("amazon-bedrock/claude-test")',
+      { AWS_ACCESS_KEY_ID: "access-key-id", AWS_SECRET_ACCESS_KEY: "secret-access-key" },
+    );
+    try {
+      await expect(result).resolves.toMatchObject({ kind: "review" });
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+
+  it("treats empty fallback credentials as missing", async () => {
+    const { workspace, result } = await runWithProviderEnv(
+      'pipr.model("amazon-bedrock/claude-test")',
+      { AWS_ACCESS_KEY_ID: "", AWS_SECRET_ACCESS_KEY: "" },
+    );
+    try {
+      await expect(result).rejects.toThrow("Missing provider env vars: AWS_BEARER_TOKEN_BEDROCK");
+      await expectPiNotCalled(workspace);
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+
+  it("redacts a custom-named provider apiKey from pull request logs", async () => {
+    const secret = "custom-named-provider-secret";
+    const logs = memoryRuntimeLogSink();
+    const { workspace, result } = await runWithProviderEnv(
+      'pipr.model("deepseek/deepseek-reasoner", { apiKey: pipr.secret({ name: "FOO" }) })',
+      { FOO: secret },
+      { failWith: `\${env:FOO}\nmodel exploded`, logSink: logs.logSink },
+    );
+    try {
+      await expect(result).rejects.toThrow("Pi agent failed");
+      const output = logs.messages.join("\n");
+      expect(output).toContain("model exploded");
+      expect(output).not.toContain(secret);
     } finally {
       await removeWorkspace(workspace.rootDir);
     }
@@ -1310,4 +1435,561 @@ function supersedeProgressComment(
     /token=[A-Za-z0-9-]+/,
     "token=00000000-0000-4000-8000-000000000000",
   );
+}
+
+describe("runHostRunCommand finding outcomes", () => {
+  it("returns Finding Outcome events from an opened review and its synchronize follow-up", async () => {
+    const workspace = await createCommandWorkspace({
+      checkoutBaseBeforeRun: true,
+      baseConfigTs: reviewConfigTs().replace(
+        'changeRequest: ["opened"]',
+        'changeRequest: ["opened", "updated"]',
+      ),
+    });
+    const traceDirectory = path.join(workspace.rootDir, "traces");
+    const github = statefulGitHubPublicationClient(workspace);
+    const bundles: string[] = [];
+    const run = async (action: "opened" | "synchronize") => {
+      const eventPath = path.join(workspace.rootDir, `${action}.json`);
+      await writeChangeRequestEvent(eventPath, workspace, action);
+      const result = await runTestHostCommand({
+        rootDir: workspace.rootDir,
+        configDir: ".pipr",
+        eventPath,
+        dryRun: false,
+        env: {
+          ...pullRequestEnv(workspace.rootDir, eventPath),
+          PIPR_RUN_STORE_DIR: traceDirectory,
+        },
+        githubPublicationClient: github.client,
+        piProviderModule: workspace.pi.providerModule,
+        onRunBundleFinalized(bundle) {
+          bundles.push(bundle.directory);
+        },
+      });
+      if (result.kind !== "review") throw new Error(`Expected review, received ${result.kind}`);
+      return result;
+    };
+    try {
+      await workspace.pi.answer(
+        JSON.stringify({
+          summary: { body: "One issue." },
+          inlineFindings: [
+            { ...changedLineFinding, body: "Unchecked value." },
+            {
+              ...changedLineFinding,
+              path: "src/missing.ts",
+              rangeId: "missing",
+              body: "Phantom.",
+            },
+          ],
+        }),
+      );
+      const opened = await run("opened");
+      const publishedId = opened.publication.postedFindingIds[0];
+      expect(opened.findingEvents.map((event) => [event.kind, event.reasonCode])).toEqual([
+        ["proposed", undefined],
+        ["proposed", undefined],
+        ["dropped", "unknown-range"],
+        ["published", undefined],
+      ]);
+      expect(opened.findingEvents.at(-1)).toMatchObject({
+        findingId: publishedId,
+        workId: opened.review.run.id,
+        headSha: workspace.headSha,
+        agent: "reviewer",
+        configHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
+      expect(github.reviewComments[0]?.body).toContain(`id=${publishedId}`);
+      expect(JSON.stringify(opened.findingEvents)).not.toContain("src/missing.ts");
+      const ledger = JSON.parse(
+        await readFile(path.join(bundles[0] ?? "", "artifacts", "ledger.json"), "utf8"),
+      );
+      expect(ledger.events).toEqual(opened.findingEvents);
+      expect(Object.values(ledger.evidence).map((item) => (item as { path: string }).path)).toEqual(
+        ["src/a.ts", "src/missing.ts"],
+      );
+
+      runGitCommand(["checkout", "--detach", workspace.headSha], workspace.rootDir);
+      await Bun.write(path.join(workspace.rootDir, "src", "a.ts"), "export const value = 3;\n");
+      runGitCommand(["commit", "--no-verify", "-am", "fix"], workspace.rootDir);
+      workspace.headSha = currentGitHead(workspace.rootDir);
+      runGitCommand(["checkout", "--detach", workspace.baseSha], workspace.rootDir);
+      await workspace.pi.script({
+        responses: [{ text: '{"summary":{"body":"No findings."},"inlineFindings":[]}' }],
+        rules: [
+          {
+            when: { promptIncludes: "currentHeadSha" },
+            response: {
+              text: JSON.stringify({ findings: [{ id: publishedId, status: "fixed" }] }),
+            },
+          },
+        ],
+      });
+      const synchronized = await run("synchronize");
+
+      expect(
+        synchronized.findingEvents.map((event) => [event.kind, event.findingId, event.headSha]),
+      ).toEqual([["fixed", publishedId, workspace.headSha]]);
+      expect(synchronized.findingEvents[0]?.eventId).not.toBe(opened.findingEvents[0]?.eventId);
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+});
+
+describe("runHostRunCommand finding outcomes after a failure", () => {
+  it("reports the outcomes recorded before a partial publication failure", async () => {
+    const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
+    const github = statefulGitHubPublicationClient(workspace);
+    const createReviewComment = github.client.createReviewComment.bind(github.client);
+    let inlineWrites = 0;
+    github.client.createReviewComment = async (options) => {
+      inlineWrites += 1;
+      if (inlineWrites === 2) throw new Error("inline comment rejected");
+      return await createReviewComment(options);
+    };
+    const reported: HostRunFindingEvents[] = [];
+    const eventPath = path.join(workspace.rootDir, "opened.json");
+    await writeChangeRequestEvent(eventPath, workspace, "opened");
+    try {
+      await workspace.pi.answer(
+        JSON.stringify({
+          summary: { body: "Two issues." },
+          inlineFindings: [
+            { ...changedLineFinding, body: "First issue." },
+            {
+              ...changedLineFinding,
+              path: ".pipr/config.ts",
+              startLine: 3,
+              endLine: 3,
+              body: "Second issue.",
+            },
+          ],
+        }),
+      );
+      await expect(
+        runTestHostCommand({
+          rootDir: workspace.rootDir,
+          configDir: ".pipr",
+          eventPath,
+          dryRun: false,
+          env: pullRequestEnv(workspace.rootDir, eventPath),
+          githubPublicationClient: github.client,
+          piProviderModule: workspace.pi.providerModule,
+          onFindingEvents(findings) {
+            reported.push(findings);
+          },
+        }),
+      ).rejects.toThrow("inline comment publication failed");
+
+      expect(reported).toHaveLength(1);
+      expect(reported[0]).toMatchObject({
+        repository: "local/pipr",
+        threadResolution: "available",
+      });
+      expect(reported[0]?.events.map((event) => event.kind)).toEqual([
+        "proposed",
+        "proposed",
+        "published",
+      ]);
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+});
+
+describe("runHostRunCommand finding outcomes of interrupted or filtered publication", () => {
+  const twoFindings = JSON.stringify({
+    summary: { body: "Two issues." },
+    inlineFindings: [
+      { ...changedLineFinding, body: "First issue." },
+      {
+        ...changedLineFinding,
+        path: ".pipr/config.ts",
+        startLine: 4,
+        endLine: 5,
+        body: "Second issue.",
+      },
+    ],
+  });
+
+  it("records published for inline comments posted before the head moved", async () => {
+    const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
+    const github = statefulGitHubPublicationClient(workspace);
+    const createReviewComment = github.client.createReviewComment.bind(github.client);
+    const reviewedHead = workspace.headSha;
+    let currentHead = reviewedHead;
+    github.client.getPullRequestHeadSha = async () => currentHead;
+    github.client.createReviewComment = async (options) => {
+      const created = await createReviewComment(options);
+      currentHead = "f".repeat(40);
+      return created;
+    };
+    const reported: HostRunFindingEvents[] = [];
+    const eventPath = path.join(workspace.rootDir, "opened.json");
+    await writeChangeRequestEvent(eventPath, workspace, "opened");
+    try {
+      await workspace.pi.answer(twoFindings);
+      await runTestHostCommand({
+        rootDir: workspace.rootDir,
+        configDir: ".pipr",
+        eventPath,
+        dryRun: false,
+        env: pullRequestEnv(workspace.rootDir, eventPath),
+        githubPublicationClient: github.client,
+        piProviderModule: workspace.pi.providerModule,
+        onFindingEvents(findings) {
+          reported.push(findings);
+        },
+      }).catch(() => undefined);
+
+      expect(github.reviewComments).toHaveLength(1);
+      expect(reported[0]?.events.map((event) => event.kind)).toEqual([
+        "proposed",
+        "proposed",
+        "published",
+      ]);
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+
+  it("records findings the host cannot post inline as dropped", async () => {
+    const workspace = await createCommandWorkspace({ checkoutBaseBeforeRun: true });
+    const github = statefulGitHubPublicationClient(workspace);
+    const adapter = createGitHubHostAdapter({ publicationClient: github.client });
+    const eventPath = path.join(workspace.rootDir, "opened.json");
+    await writeChangeRequestEvent(eventPath, workspace, "opened");
+    try {
+      await workspace.pi.answer(twoFindings);
+      const result = await runTestHostCommand({
+        rootDir: workspace.rootDir,
+        configDir: ".pipr",
+        eventPath,
+        dryRun: false,
+        env: pullRequestEnv(workspace.rootDir, eventPath),
+        hostAdapter: {
+          ...adapter,
+          capabilities: { ...adapter.capabilities, multilineInlineComments: false },
+        },
+        piProviderModule: workspace.pi.providerModule,
+      });
+      if (result.kind !== "review") throw new Error(`Expected review, received ${result.kind}`);
+
+      expect(result.findingEvents.map((event) => [event.kind, event.reasonCode])).toEqual([
+        ["proposed", undefined],
+        ["proposed", undefined],
+        ["dropped", "inline-unsupported"],
+        ["published", undefined],
+      ]);
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+
+  it("records a synchronize verdict only once its thread reply is posted", async () => {
+    const workspace = await createCommandWorkspace({
+      checkoutBaseBeforeRun: true,
+      baseConfigTs: reviewConfigTs().replace(
+        'changeRequest: ["opened"]',
+        'changeRequest: ["opened", "updated"]',
+      ),
+    });
+    const github = statefulGitHubPublicationClient(workspace);
+    const run = async (action: "opened" | "synchronize") => {
+      const eventPath = path.join(workspace.rootDir, `${action}.json`);
+      await writeChangeRequestEvent(eventPath, workspace, action);
+      const result = await runTestHostCommand({
+        rootDir: workspace.rootDir,
+        configDir: ".pipr",
+        eventPath,
+        dryRun: false,
+        env: pullRequestEnv(workspace.rootDir, eventPath),
+        githubPublicationClient: github.client,
+        piProviderModule: workspace.pi.providerModule,
+      });
+      if (result.kind !== "review") throw new Error(`Expected review, received ${result.kind}`);
+      return result;
+    };
+    try {
+      await workspace.pi.answer(
+        JSON.stringify({
+          summary: { body: "One issue." },
+          inlineFindings: [{ ...changedLineFinding, body: "Unchecked value." }],
+        }),
+      );
+      const publishedId = (await run("opened")).publication.postedFindingIds[0];
+
+      runGitCommand(["checkout", "--detach", workspace.headSha], workspace.rootDir);
+      await Bun.write(path.join(workspace.rootDir, "src", "a.ts"), "export const value = 3;\n");
+      runGitCommand(["commit", "--no-verify", "-am", "fix"], workspace.rootDir);
+      workspace.headSha = currentGitHead(workspace.rootDir);
+      runGitCommand(["checkout", "--detach", workspace.baseSha], workspace.rootDir);
+      await workspace.pi.script({
+        responses: [{ text: '{"summary":{"body":"No findings."},"inlineFindings":[]}' }],
+        rules: [
+          {
+            when: { promptIncludes: "currentHeadSha" },
+            response: {
+              text: JSON.stringify({ findings: [{ id: publishedId, status: "fixed" }] }),
+            },
+          },
+        ],
+      });
+      github.client.createReviewCommentReply = async () => {
+        throw new Error("reply rejected");
+      };
+      const synchronized = await run("synchronize");
+
+      expect(synchronized.findingEvents.map((event) => event.kind)).not.toContain("fixed");
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+});
+
+describe("runHostRunCommand finding outcome history", () => {
+  it("carries outcome history across opened, reply, and synchronize runs", async () => {
+    const workspace = await createCommandWorkspace({
+      checkoutBaseBeforeRun: true,
+      baseConfigTs: reviewConfigTs().replace(
+        'changeRequest: ["opened"]',
+        'changeRequest: ["opened", "updated"]',
+      ),
+    });
+    const traceDirectory = path.join(workspace.rootDir, "traces");
+    const github = statefulGitHubPublicationClient(workspace);
+    const bundles: string[] = [];
+    const run = async (eventName: "pull_request" | "pull_request_review_comment") => {
+      const eventPath = path.join(workspace.rootDir, `${eventName}.json`);
+      const env =
+        eventName === "pull_request"
+          ? pullRequestEnv(workspace.rootDir, eventPath)
+          : reviewCommentEnv(workspace.rootDir, eventPath);
+      return await runTestHostCommand({
+        rootDir: workspace.rootDir,
+        configDir: ".pipr",
+        eventPath,
+        dryRun: false,
+        env: { ...env, PIPR_RUN_STORE_DIR: traceDirectory },
+        githubClient: fakeGitHubClient(workspace, "write"),
+        githubPublicationClient: github.client,
+        piProviderModule: workspace.pi.providerModule,
+        onRunBundleFinalized(bundle) {
+          bundles.push(bundle.directory);
+        },
+      });
+    };
+    const review = async (action: "opened" | "synchronize") => {
+      await writeChangeRequestEvent(
+        path.join(workspace.rootDir, "pull_request.json"),
+        workspace,
+        action,
+      );
+      const result = await run("pull_request");
+      if (result.kind !== "review") throw new Error(`Expected review, received ${result.kind}`);
+      return result;
+    };
+    const issueComments: string[] = [];
+    const storedHistory = () =>
+      extractPriorReviewState(issueComments.at(-1), 1)?.findings.map((record) => [
+        record.id,
+        record.h,
+      ]);
+    const createIssueComment = github.client.createIssueComment;
+    github.client.createIssueComment = async (options) => {
+      issueComments.push(options.body);
+      return await createIssueComment(options);
+    };
+    const updateIssueComment = github.client.updateIssueComment;
+    github.client.updateIssueComment = async (options) => {
+      issueComments.push(options.body);
+      return await updateIssueComment(options);
+    };
+    try {
+      await workspace.pi.answer(
+        JSON.stringify({
+          summary: { body: "One issue." },
+          inlineFindings: [{ ...changedLineFinding, body: "Unchecked value." }],
+        }),
+      );
+      const opened = await review("opened");
+      const findingId = opened.publication.postedFindingIds[0] ?? "";
+      const head1 = workspace.headSha.slice(0, 12);
+      expect(storedHistory()).toEqual([[findingId, [["p", head1]]]]);
+      const openedLedger = JSON.parse(
+        await readFile(path.join(bundles[0] ?? "", "artifacts", "ledger.json"), "utf8"),
+      );
+      expect(openedLedger.threadResolution).toBe("available");
+
+      const parentId = github.reviewComments[0]?.id ?? 0;
+      const replyId = github.humanReply(parentId, "The caller validates this earlier.");
+      await writeReviewCommentEvent(
+        path.join(workspace.rootDir, "pull_request_review_comment.json"),
+        {
+          commentId: replyId,
+          parentCommentId: parentId,
+        },
+      );
+      await workspace.pi.answer(
+        JSON.stringify({
+          findings: [{ id: findingId, status: "still-valid", response: "Still applies." }],
+        }),
+      );
+      const replied = await run("pull_request_review_comment");
+      if (replied.kind !== "verifier") throw new Error(`Expected verifier, got ${replied.kind}`);
+      expect(replied.findingEvents.map((event) => [event.kind, event.actorPermission])).toEqual([
+        ["replied", "write"],
+        ["still-valid", undefined],
+      ]);
+
+      github.humanResolve(parentId);
+      runGitCommand(["checkout", "--detach", workspace.headSha], workspace.rootDir);
+      await Bun.write(path.join(workspace.rootDir, "src", "a.ts"), "export const value = 3;\n");
+      runGitCommand(["commit", "--no-verify", "-am", "rename"], workspace.rootDir);
+      workspace.headSha = currentGitHead(workspace.rootDir);
+      runGitCommand(["checkout", "--detach", workspace.baseSha], workspace.rootDir);
+      await workspace.pi.answer('{"summary":{"body":"No findings."},"inlineFindings":[]}');
+      const synchronized = await review("synchronize");
+
+      expect(
+        synchronized.findingEvents.map((event) => [
+          event.kind,
+          event.findingId,
+          event.actorPermission,
+        ]),
+      ).toEqual([
+        ["replied", findingId, "unknown"],
+        ["still-valid", findingId, undefined],
+        ["resolved-by-human", findingId, undefined],
+      ]);
+      expect(synchronized.findingEvents.slice(0, 2).map((event) => event.eventId)).toEqual(
+        replied.findingEvents.map((event) => event.eventId),
+      );
+      expect(synchronized.findingEvents[2]).toMatchObject({ agent: "reviewer" });
+      expect(storedHistory()).toEqual([
+        [
+          findingId,
+          [
+            ["p", head1],
+            ["r", head1],
+            ["s", head1],
+            ["h", head1],
+          ],
+        ],
+      ]);
+
+      await workspace.pi.answer('{"summary":{"body":"No findings."},"inlineFindings":[]}');
+      const rerun = await review("synchronize");
+      // A rerun reports the same host-observed outcomes again under the same event IDs, so stats
+      // stay complete even if the earlier run's bundle is lost, and history does not grow.
+      expect(rerun.findingEvents.map((event) => event.eventId)).toEqual(
+        synchronized.findingEvents.map((event) => event.eventId),
+      );
+      expect(storedHistory()).toEqual([
+        [
+          findingId,
+          [
+            ["p", head1],
+            ["r", head1],
+            ["s", head1],
+            ["h", head1],
+          ],
+        ],
+      ]);
+    } finally {
+      await removeWorkspace(workspace.rootDir);
+    }
+  });
+});
+
+const changedLineFinding = {
+  path: "src/a.ts",
+  rangeId: "unknown",
+  side: "RIGHT",
+  startLine: 1,
+  endLine: 1,
+} as const;
+
+async function writeChangeRequestEvent(
+  eventPath: string,
+  workspace: Awaited<ReturnType<typeof createCommandWorkspace>>,
+  action: "opened" | "synchronize",
+): Promise<void> {
+  await Bun.write(
+    eventPath,
+    JSON.stringify({
+      action,
+      number: 1,
+      repository: { full_name: "local/pipr" },
+      pull_request: {
+        number: 1,
+        title: "Test PR",
+        body: "Test body",
+        base: { sha: workspace.baseSha, repo: { full_name: "local/pipr" } },
+        head: { sha: workspace.headSha },
+      },
+    }),
+  );
+}
+
+/** A GitHub publication fake that keeps posted inline comments and threads across runs. */
+function statefulGitHubPublicationClient(
+  workspace: Awaited<ReturnType<typeof createCommandWorkspace>>,
+) {
+  const client = fakeGitHubPublicationClient(workspace);
+  const reviewComments: Awaited<ReturnType<typeof client.listReviewComments>> = [];
+  const threads: Array<{ id: string; isResolved: boolean; commentIds: number[] }> = [];
+  const addComment = (body: string, authorLogin: string, inReplyTo?: number) => {
+    const id = 100 + reviewComments.length;
+    reviewComments.push({
+      id,
+      body,
+      authorLogin,
+      path: undefined,
+      commitId: undefined,
+      line: undefined,
+      startLine: undefined,
+      side: undefined,
+      startSide: undefined,
+    });
+    const thread = threads.find((item) => inReplyTo && item.commentIds.includes(inReplyTo));
+    if (thread) thread.commentIds.push(id);
+    else threads.push({ id: `thread-${id}`, isResolved: false, commentIds: [id] });
+    return id;
+  };
+  client.listReviewComments = async () => reviewComments;
+  client.listReviewThreads = async () =>
+    threads.map((thread) => ({ ...thread, viewerCanResolve: true }));
+  client.createReviewComment = async (options) => {
+    const id = addComment(options.body, "github-actions[bot]");
+    Object.assign(reviewComments.at(-1) ?? {}, {
+      path: options.path,
+      commitId: options.commit_id,
+      line: options.line,
+      startLine: options.start_line,
+      side: options.side,
+      startSide: options.start_side,
+    });
+    return { id };
+  };
+  client.createReviewCommentReply = async (options) => ({
+    id: addComment(options.body, "github-actions[bot]", options.commentId),
+  });
+  client.resolveReviewThread = async (options) => {
+    const thread = threads.find((item) => item.id === options.threadId);
+    if (thread) thread.isResolved = true;
+  };
+  return {
+    client,
+    reviewComments,
+    /** A human reply in the thread of `commentId`. */
+    humanReply: (commentId: number, body: string) => addComment(body, "somu", commentId),
+    /** A human resolving the thread of `commentId` in the host UI. */
+    humanResolve(commentId: number) {
+      const thread = threads.find((item) => item.commentIds.includes(commentId));
+      if (thread) thread.isResolved = true;
+    },
+  };
 }

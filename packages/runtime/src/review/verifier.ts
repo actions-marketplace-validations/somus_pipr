@@ -1,8 +1,10 @@
 import type { ModelProfile, PiprRunContext, Schema } from "@usepipr/sdk";
-import type { RuntimeAgent } from "@usepipr/sdk/internal";
+import { type RuntimeAgent, zodOutputSchema } from "@usepipr/sdk/internal";
 import { z } from "zod";
+import { createDiffContext } from "../diff/diff-context.js";
 import type { RunObserver } from "../observability/types.js";
-import type { PiRunner } from "../pi/types.js";
+import { withPiRunWorkspace } from "../pi/runner.js";
+import type { PiProviderModule, PiRunner } from "../pi/types.js";
 import type {
   InlineThreadContext,
   PriorFindingRecord,
@@ -31,6 +33,8 @@ export type VerifierMode =
       reply: {
         commentId: string;
         parentCommentId: string;
+        /** Present for hosts whose comment ids repeat across threads. */
+        threadId?: string;
         body: string;
         actor: string;
       };
@@ -45,8 +49,9 @@ export type RunVerifierOptions = {
   verifierProvider: ProviderConfig;
   plan: Parameters<typeof runReviewAgent>[0]["runtime"]["plan"];
   env?: NodeJS.ProcessEnv;
-  piExecutable?: string;
-  piAgentDir?: string;
+  piProviderModule?: PiProviderModule;
+  piAuthFile?: string;
+  piStoreDir?: string;
   piRunner?: PiRunner;
   diffManifest: DiffManifest;
   priorReviewState?: PriorReviewState;
@@ -59,9 +64,18 @@ export type RunVerifierOptions = {
   agentRunBudget?: AgentRunBudget;
 };
 
+/** A verifier decision that took effect, reported as a Finding Outcome. */
+export type VerifierVerdict = {
+  findingId: string;
+  status: "fixed" | "still-valid";
+  /** Thread action that leaves the verdict's marker on the host, if any. */
+  action?: ThreadAction;
+};
+
 export type VerifierResult = {
   priorReviewState?: PriorReviewState;
   threadActions: ThreadAction[];
+  verdicts: VerifierVerdict[];
   providerModels: string[];
 };
 
@@ -81,7 +95,7 @@ const maxVerifierInputText = 4000;
 export async function runInternalVerifier(options: RunVerifierOptions): Promise<VerifierResult> {
   const prior = options.priorReviewState;
   if (!prior || !autoResolveEnabled(options.config, options.mode)) {
-    return { priorReviewState: prior, threadActions: [], providerModels: [] };
+    return { priorReviewState: prior, threadActions: [], verdicts: [], providerModels: [] };
   }
 
   const candidates = verifierCandidates(prior, options.threadContexts, options.mode);
@@ -92,9 +106,23 @@ export async function runInternalVerifier(options: RunVerifierOptions): Promise<
     threadContexts: options.threadContexts.length,
   });
   if (candidates.length === 0) {
-    return { priorReviewState: prior, threadActions: [], providerModels: [] };
+    return { priorReviewState: prior, threadActions: [], verdicts: [], providerModels: [] };
   }
+  if (options.piRunner) {
+    return await verifyCandidates(options, options.piRunner, prior, candidates);
+  }
+  return await withPiRunWorkspace(
+    { workspace: options.workspace, env: options.env, storeDir: options.piStoreDir },
+    async (piRunner) => await verifyCandidates(options, piRunner, prior, candidates),
+  );
+}
 
+async function verifyCandidates(
+  options: RunVerifierOptions,
+  piRunner: PiRunner,
+  prior: PriorReviewState,
+  candidates: Array<{ finding: PriorFindingRecord; thread: InlineThreadContext }>,
+): Promise<VerifierResult> {
   try {
     const outputSchema = verifierSchemaForCandidates(
       candidates.map((candidate) => candidate.finding.id),
@@ -112,9 +140,9 @@ export async function runInternalVerifier(options: RunVerifierOptions): Promise<
         provider: options.provider,
         plan: options.plan,
         env: options.env,
-        piExecutable: options.piExecutable,
-        piAgentDir: options.piAgentDir,
-        piRunner: options.piRunner,
+        piProviderModule: options.piProviderModule,
+        piAuthFile: options.piAuthFile,
+        piRunner,
         run: options.run,
         log: options.log,
         runObserver: options.runObserver,
@@ -124,7 +152,7 @@ export async function runInternalVerifier(options: RunVerifierOptions): Promise<
       },
     });
     const output = outputSchema.parse(result.value);
-    return applyVerifierOutput(options, candidates, output, result.providerModels);
+    return applyVerifierOutput(options, prior, candidates, output, result.providerModels);
   } catch (error) {
     if (error instanceof AgentRunBudgetExhaustedError) {
       throw error;
@@ -132,7 +160,7 @@ export async function runInternalVerifier(options: RunVerifierOptions): Promise<
     options.log?.warning("verifier failed closed", {
       error: error instanceof Error ? error.message : String(error),
     });
-    return { priorReviewState: prior, threadActions: [], providerModels: [] };
+    return { priorReviewState: prior, threadActions: [], verdicts: [], providerModels: [] };
   }
 }
 
@@ -142,7 +170,7 @@ function verifierInput(
   candidates: Array<{ finding: PriorFindingRecord; thread: InlineThreadContext }>,
 ) {
   return {
-    manifest: options.diffManifest,
+    diff: createDiffContext(options.diffManifest),
     runId: options.run.id,
     mode: options.mode.kind,
     reviewedHeadSha: prior.reviewedHeadSha,
@@ -181,6 +209,7 @@ function verifierCandidates(
   contexts: InlineThreadContext[],
   mode: VerifierMode,
 ) {
+  const replied = mode.kind === "user-reply" ? replyThreadContext(contexts, mode.reply) : undefined;
   return prior.findings
     .filter((finding) => finding.status === "open")
     .flatMap((finding) => {
@@ -193,7 +222,7 @@ function verifierCandidates(
       if (!context || context.threadResolved) {
         return [];
       }
-      if (mode.kind === "user-reply" && context.parentCommentId !== mode.reply.parentCommentId) {
+      if (mode.kind === "user-reply" && context !== replied) {
         return [];
       }
       return [{ finding, thread: context }];
@@ -202,6 +231,7 @@ function verifierCandidates(
 
 function applyVerifierOutput(
   options: RunVerifierOptions,
+  prior: PriorReviewState,
   candidates: Array<{ finding: PriorFindingRecord; thread: InlineThreadContext }>,
   output: VerifierOutput,
   providerModels: string[],
@@ -209,27 +239,28 @@ function applyVerifierOutput(
   const candidateById = new Map(candidates.map((candidate) => [candidate.finding.id, candidate]));
   const resolvedIds: string[] = [];
   const threadActions: ThreadAction[] = [];
+  const verdicts: VerifierVerdict[] = [];
 
   for (const item of output.findings) {
     const candidate = candidateById.get(item.id);
     const action = verifierThreadAction(options, candidate, item);
-    if (!candidate || item.status === "unknown") {
+    if (candidate && item.status === "still-valid") {
+      verdicts.push({ findingId: item.id, status: "still-valid", ...(action ? { action } : {}) });
+    }
+    if (!action) {
       continue;
     }
-    if (item.status === "fixed" && action?.kind === "resolve") {
+    if (action.kind === "resolve") {
+      verdicts.push({ findingId: item.id, status: "fixed", action });
       resolvedIds.push(item.id);
     }
-    if (action) {
-      threadActions.push(action);
-    }
+    threadActions.push(action);
   }
 
   return {
-    priorReviewState:
-      resolvedIds.length > 0
-        ? resolvePriorFindings(options.priorReviewState as PriorReviewState, resolvedIds)
-        : options.priorReviewState,
+    priorReviewState: resolvedIds.length > 0 ? resolvePriorFindings(prior, resolvedIds) : prior,
     threadActions,
+    verdicts,
     providerModels,
   };
 }
@@ -295,8 +326,28 @@ function stillValidReplyAction(
     commentId: candidate.thread.parentCommentId,
     threadId: candidate.thread.threadId,
     body,
-    responseKey: `reply-${options.mode.reply.commentId}:still-valid:${item.id}`,
+    responseKey: `reply-${options.mode.reply.commentId}:${replyThreadKey(candidate.thread)}:still-valid:${item.id}`,
   };
+}
+
+type ReplyThread = Pick<InlineThreadContext, "threadId" | "parentCommentId">;
+
+/** The thread a user reply belongs to: by thread id when the host reports one, else by parent comment. */
+export function replyThreadContext<Thread extends ReplyThread>(
+  contexts: readonly Thread[],
+  reply: { parentCommentId: string; threadId?: string },
+): Thread | undefined {
+  return reply.threadId === undefined
+    ? contexts.find((context) => context.parentCommentId === reply.parentCommentId)
+    : contexts.find((context) => context.threadId === reply.threadId);
+}
+
+/**
+ * A thread's key in reply markers and Finding Outcome anchors: its host thread id, else its root
+ * comment id, URI-encoded so it never contains `:`.
+ */
+export function replyThreadKey(thread: ReplyThread): string {
+  return encodeURIComponent(thread.threadId ?? thread.parentCommentId);
 }
 
 function verifierResponseBody(response: string | undefined): string | undefined {
@@ -334,12 +385,11 @@ function internalVerifierAgent(
         .join("\n"),
       prompt: (value) => {
         const input = value as VerifierInput;
-        const { manifest: _manifest, ...verifierPromptInput } = input;
+        const { diff: _diff, ...verifierPromptInput } = input;
         return JSON.stringify(verifierPromptInput, null, 2);
       },
       tools: [],
       timeout: "2m",
-      retry: { invalidOutput: 1, transientFailure: 0 },
     },
   };
 }
@@ -365,20 +415,7 @@ function verifierSchemaForCandidates(candidateIds: readonly string[]): Schema<Ve
         seenIds.add(finding.id);
       }
     });
-  return {
-    kind: "pipr.schema",
-    id: "core/prior-finding-verification",
-    jsonSchema: z.toJSONSchema(outputSchema) as Schema<VerifierOutput>["jsonSchema"],
-    parse(value) {
-      return outputSchema.parse(value);
-    },
-    safeParse(value) {
-      const parsed = outputSchema.safeParse(value);
-      return parsed.success
-        ? { success: true, data: parsed.data }
-        : { success: false, error: parsed.error };
-    },
-  };
+  return zodOutputSchema("core/prior-finding-verification", outputSchema);
 }
 
 function modelProfile(provider: ProviderConfig): ModelProfile {

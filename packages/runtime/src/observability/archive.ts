@@ -17,6 +17,8 @@ export {
   type ValidatedRunBundle,
 } from "./bundle-validation.js";
 
+import { isMissingFileError, requireRealDirectory } from "./recorder-fs.js";
+
 export type RunRecordState =
   | "available"
   | "in-progress"
@@ -149,6 +151,15 @@ export class FileSystemRunArchiveSource implements RunArchiveSource {
   }
 }
 
+/**
+ * One span per agent attempt; it carries the attempt's usage totals. Bundles captured before
+ * per-turn model spans recorded each attempt as a `gen_ai.chat` span with the same attributes.
+ */
+function agentAttemptSpans(spans: RunSpanRecord[]): RunSpanRecord[] {
+  const attempts = spans.filter((span) => span.name === "gen_ai.invoke_agent");
+  return attempts.length > 0 ? attempts : spans.filter((span) => span.name === "gen_ai.chat");
+}
+
 export function diagnoseRunBundle(bundle: ValidatedRunBundle): RunDiagnosis {
   const timedSpans = bundle.spans.filter(
     (span): span is RunSpanRecord & { durationMs: number } => span.durationMs !== undefined,
@@ -170,7 +181,9 @@ export function diagnoseRunBundle(bundle: ValidatedRunBundle): RunDiagnosis {
       durationMs: span.durationMs,
       status: span.status,
     }));
-  const usage = bundle.spans.reduce(
+  // Each agent attempt carries its usage totals; per-turn model spans repeat them, so they are not summed again.
+  const agentAttempts = agentAttemptSpans(bundle.spans);
+  const usage = agentAttempts.reduce(
     (total, span) => {
       const cacheRead = addSafeTokenTotal(
         total.cacheReadTokens,
@@ -229,7 +242,7 @@ export function diagnoseRunBundle(bundle: ValidatedRunBundle): RunDiagnosis {
   const structuralSpan = timedSpans.find((span) => span.name === "pipr.diff.structural_analysis");
   const budgetSpan = bundle.spans.find((span) => span.name === "pipr.agent.run_budget");
   const modelAttempts = timedSpans
-    .filter((span) => span.name === "gen_ai.chat")
+    .filter((span) => agentAttempts.includes(span))
     .sort(compareSpans)
     .map(modelAttemptDiagnosis);
 
@@ -239,8 +252,8 @@ export function diagnoseRunBundle(bundle: ValidatedRunBundle): RunDiagnosis {
     criticalPath,
     phaseDurations,
     agentRetryAttempts: bundle.spans.filter((span) => span.name === "pipr.agent.retry").length,
-    modelRetryAttempts: bundle.spans.filter(
-      (span) => span.name === "gen_ai.chat" && span.attributes["pipr.attempt.type"] === "retry",
+    modelRetryAttempts: agentAttempts.filter(
+      (span) => span.attributes["pipr.attempt.type"] === "retry",
     ).length,
     backoffDurationsMs: bundle.spans
       .filter((span) => span.name === "pipr.agent.retry")
@@ -387,13 +400,6 @@ function statusMatches(status: RunQuery["status"], record: RunRecord): boolean {
   return status === undefined || record.state === status || record.outcome === status;
 }
 
-async function requireRealDirectory(directory: string): Promise<void> {
-  const details = await lstat(directory);
-  if (details.isSymbolicLink())
-    throw new Error(`Run bundle directory cannot be a symlink: ${directory}`);
-  if (!details.isDirectory()) throw new Error(`Run bundle path is not a directory: ${directory}`);
-}
-
 function compareSpans(left: RunSpanRecord, right: RunSpanRecord): number {
   return left.startedAt.localeCompare(right.startedAt) || left.name.localeCompare(right.name);
 }
@@ -413,18 +419,7 @@ function numberAttribute(span: RunSpanRecord, key: string): number {
 }
 
 function diagnoseCacheUsageStatus(spans: RunSpanRecord[]): "complete" | "partial" | "unavailable" {
-  const usageKeys = [
-    "gen_ai.usage.input_tokens",
-    "gen_ai.usage.output_tokens",
-    "pipr.usage.cache_read_tokens",
-    "pipr.usage.cache_write_tokens",
-    "pipr.usage.cost_usd",
-  ];
-  const usageSpans = spans.filter((span) =>
-    usageKeys.some((key) => Object.hasOwn(span.attributes, key)),
-  );
-  const modelAttempts = spans.filter((span) => span.name === "gen_ai.chat");
-  const statusSpans = modelAttempts.length > 0 ? modelAttempts : usageSpans;
+  const statusSpans = agentAttemptSpans(spans);
   const statuses = statusSpans
     .map((span) => stringAttribute(span, "pipr.usage.cache_status"))
     .filter(
@@ -462,10 +457,6 @@ function sumLogField(logs: RunLogRecord[], field: string): number {
     const value = log.fields[field];
     return sum + (typeof value === "number" ? value : 0);
   }, 0);
-}
-
-function isMissingFileError(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
 async function readStoreEntries(

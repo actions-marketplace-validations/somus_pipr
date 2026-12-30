@@ -1,20 +1,35 @@
-import type { PiprRunContext, PiprRunSummary } from "@usepipr/sdk";
+import type { FindingActorPermission, PiprRunContext, PiprRunSummary } from "@usepipr/sdk";
+import { registerProviderSecrets } from "../config/provider-credentials.js";
 import { buildDiffManifest } from "../diff/diff.js";
 import type { CodeHostAdapter, ReviewCommentReplyEvent } from "../hosts/types.js";
+import { recordArtifactSafely } from "../observability/capture-sinks.js";
+import type { InlineThreadContext, PriorReviewState } from "../publication/types.js";
 import { resolveProvider } from "../review/agent/prompt-assembly.js";
 import type { PiRunStats } from "../review/agent/review-run-types.js";
-import { isPiprThreadActionReplyBody } from "../review/prior-state.js";
+import { isPiprThreadActionReplyBody } from "../review/comment-markers.js";
+import {
+  type FindingOutcomeEmission,
+  findingLedgerContext,
+  findingOutcomeAnchors,
+  verifierVerdictOutcome,
+} from "../review/finding-ledger.js";
+import { priorFindingAttribution } from "../review/prior-state.js";
 import { redactThreadActions } from "../review/publication-redaction.js";
+import { reviewStatsForRuns, runSummaryStatsFields } from "../review/review-stats.js";
 import { stableReviewRunId } from "../review/run-identity.js";
-import { reviewStatsForRuns, runSummaryStatsFields } from "../review/task/task-output.js";
-import { runInternalVerifier } from "../review/verifier.js";
+import { replyThreadContext, replyThreadKey, runInternalVerifier } from "../review/verifier.js";
 import type { RuntimeLog } from "../shared/logging.js";
 import type { ChangeRequestEventContext, PiprConfig } from "../types.js";
-import { parseChangeRequestEventContext } from "../types.js";
 import type { HostRunPorts, HostRunServices } from "./composition.js";
 import { hasRequiredRepositoryPermission } from "./entry-dispatch.js";
-import { logEventContext, logPhase } from "./logging.js";
-import { loadTrustedRuntimeForEvent, prepareTrustedHeadCheckout } from "./trusted-runtime.js";
+import { ignore, logPhase } from "./logging.js";
+import { changeRequestPiStoreDir } from "./pi-store.js";
+import { threadActionOutcomeRecorder } from "./review-publishing.js";
+import {
+  loadCommentChangeRequest,
+  loadTrustedRuntimeForEvent,
+  prepareTrustedHeadCheckout,
+} from "./trusted-runtime.js";
 import type { HostRunCommandResult, TrustedRuntimeProject } from "./types.js";
 
 export async function runReviewCommentReplyHostRunCommand(
@@ -23,18 +38,15 @@ export async function runReviewCommentReplyHostRunCommand(
 ): Promise<HostRunCommandResult> {
   const capabilities = reviewCommentReplyDispatchCapabilities(services);
   if (capabilities.kind === "ignored") {
-    services.log.notice("event ignored", { reason: capabilities.reason });
-    return capabilities;
+    return ignore(services.log, capabilities.reason);
   }
   const runnable = runnableReviewCommentReply(reply);
   if (runnable.kind === "ignored") {
-    services.log.notice("event ignored", { reason: runnable.reason });
-    return runnable;
+    return ignore(services.log, runnable.reason);
   }
   const prepared = await prepareReviewCommentVerifier(services, reply);
   if (prepared.kind === "ignored") {
-    services.log.notice("event ignored", { reason: prepared.reason });
-    return prepared;
+    return ignore(services.log, prepared.reason);
   }
   const result = await runReviewCommentVerifier(services, prepared);
   const publication = await logPhase(services.log, "publish verifier thread actions", async () =>
@@ -42,6 +54,11 @@ export async function runReviewCommentReplyHostRunCommand(
       change: prepared.event,
       actions: result.threadActions,
       reviewedHeadSha: prepared.event.change.head.sha,
+      onThreadActionApplied: threadActionOutcomeRecorder(
+        services.findingLedger,
+        result.ledgerContext,
+        result.threadActionOutcomes,
+      ),
     }),
   );
   services.log.notice("verifier publication", {
@@ -54,6 +71,7 @@ export async function runReviewCommentReplyHostRunCommand(
     event: prepared.event,
     configSource: prepared.trustedRuntime.settings.source,
     errors: publication?.errors ?? [],
+    findingEvents: services.findingLedger.events(),
   };
 }
 
@@ -90,6 +108,7 @@ type PreparedReviewCommentVerifier =
       reply: ReviewCommentReplyEvent & { parentCommentId: string };
       event: ChangeRequestEventContext;
       trustedRuntime: TrustedRuntimeProject;
+      actorPermission: FindingActorPermission;
     };
 
 async function prepareReviewCommentVerifier(
@@ -99,27 +118,7 @@ async function prepareReviewCommentVerifier(
   if (!reply.parentCommentId) {
     return { kind: "ignored", reason: "review comment was not a reply" };
   }
-  const loaded = await logPhase(services.log, "load change request", async () =>
-    services.adapter.events.loadChangeRequest({
-      repository: reply.repository,
-      changeNumber: reply.changeNumber,
-      workspace: reply.workspace,
-      eventName: reply.eventName,
-      action: reply.action,
-      rawAction: reply.rawAction,
-    }),
-  );
-  const event = parseChangeRequestEventContext({
-    eventName: loaded.eventName ?? reply.eventName,
-    action: loaded.action ?? reply.action,
-    rawAction: loaded.rawAction ?? reply.rawAction,
-    platform: { id: services.adapter.id },
-    repository: loaded.repository,
-    coordinates: loaded.coordinates,
-    change: loaded.change,
-    workspace: loaded.workspace ?? reply.workspace,
-  });
-  logEventContext(services.log, event);
+  const event = await loadCommentChangeRequest(services, reply);
   const trustedRuntime = await loadTrustedRuntimeForEvent(services, event, services.log);
   const config = trustedRuntime.settings.config;
   if (!config.publication.autoResolve.enabled) {
@@ -128,7 +127,13 @@ async function prepareReviewCommentVerifier(
   if (!config.publication.autoResolve.userReplies.enabled) {
     return { kind: "ignored", reason: "publication.autoResolve.userReplies is disabled" };
   }
-  if (!(await verifierActorAllowed(services.adapter, event, reply, config))) {
+  const actorPermission = await allowedVerifierActorPermission(
+    services.adapter,
+    event,
+    reply,
+    config,
+  );
+  if (!actorPermission) {
     return { kind: "ignored", reason: "review comment reply actor is not allowed" };
   }
   await prepareTrustedHeadCheckout(
@@ -143,6 +148,7 @@ async function prepareReviewCommentVerifier(
     reply: { ...reply, parentCommentId: reply.parentCommentId },
     event,
     trustedRuntime,
+    actorPermission,
   };
 }
 
@@ -152,7 +158,7 @@ async function runReviewCommentVerifier(
 ) {
   const { event, reply, trustedRuntime } = prepared;
   const config = trustedRuntime.settings.config;
-  registerVerifierProviderSecrets(config, services, services.log);
+  registerProviderSecrets(config.providers, services.env, services);
   const provider = resolveProvider(config, config.defaultProvider);
   const verifierProvider = resolveProvider(
     config,
@@ -169,6 +175,7 @@ async function runReviewCommentVerifier(
       mode: "user-reply",
       commentId: reply.commentId,
       parentCommentId: reply.parentCommentId,
+      ...(reply.threadId ? { threadId: reply.threadId } : {}),
     },
   });
   const runContext: PiprRunContext = Object.freeze({ id: runId, trigger: "verifier" });
@@ -184,21 +191,18 @@ async function runReviewCommentVerifier(
     cwd: services.rootDir,
     baseSha: event.change.base.sha,
     headSha: event.change.head.sha,
+    env: services.env,
   });
-  try {
-    await services.runObserver?.recordArtifact?.({
-      kind: "diff-manifest",
-      name: "diff-manifest.json",
-      mediaType: "application/json",
-      content: JSON.stringify(diffManifest, null, 2),
-      sensitive: true,
-    });
-  } catch (error) {
-    services.log.warning("run capture artifact failed", {
-      kind: "diff-manifest",
-      error: error instanceof Error ? error.message : "unknown capture error",
-    });
-  }
+  await recordArtifactSafely(services, {
+    kind: "diff-manifest",
+    name: "diff-manifest.json",
+    mediaType: "application/json",
+    content: JSON.stringify(diffManifest, null, 2),
+    sensitive: true,
+  });
+  const priorReviewState = (
+    await services.adapter.comments?.loadPriorReviewState?.({ change: event })
+  )?.state;
   const result = await runInternalVerifier({
     workspace: services.rootDir,
     config,
@@ -207,18 +211,20 @@ async function runReviewCommentVerifier(
     verifierProvider,
     plan: trustedRuntime.plan,
     env: services.env,
-    piExecutable: services.piExecutable,
+    piProviderModule: services.piProviderModule,
+    piStoreDir: changeRequestPiStoreDir(services.piStoreRoot, event),
     piRunner: services.piRunner,
     log: services.log,
     runObserver: services.runObserver,
     diffManifest,
-    priorReviewState: await services.adapter.comments?.loadPriorReviewState?.({ change: event }),
+    priorReviewState,
     threadContexts,
     mode: {
       kind: "user-reply",
       reply: {
         commentId: reply.commentId,
         parentCommentId: reply.parentCommentId,
+        ...(reply.threadId ? { threadId: reply.threadId } : {}),
         body: reply.body,
         actor: reply.actor,
       },
@@ -229,6 +235,18 @@ async function runReviewCommentVerifier(
       piRuns.push(run);
     },
   });
+  const ledgerContext = findingLedgerContext(
+    { event, trustedConfigHash: trustedRuntime.trustedConfigHash },
+    runContext,
+  );
+  const outcomes = replyOutcomes({
+    threadContexts,
+    reply,
+    actorPermission: prepared.actorPermission,
+    verdicts: result.verdicts,
+    priorReviewState,
+  });
+  services.findingLedger.record(ledgerContext, outcomes.immediate);
   const durationMs = Date.now() - started;
   const stats = reviewStatsForRuns(piRuns, durationMs);
   const run = verifierRunSummary({
@@ -242,26 +260,13 @@ async function runReviewCommentVerifier(
   return {
     ...result,
     run,
+    ledgerContext,
+    threadActionOutcomes: outcomes.threadAction,
     threadActions: redactThreadActions({
       threadActions: result.threadActions,
       redactor: services.secretRedactor,
     }),
   };
-}
-
-function registerVerifierProviderSecrets(
-  config: PiprConfig,
-  ports: Pick<HostRunPorts, "secretRedactor" | "runObserver"> & { env: NodeJS.ProcessEnv },
-  log: RuntimeLog,
-): void {
-  for (const provider of config.providers) {
-    if (!provider.apiKeyEnv) continue;
-    const value = ports.env[provider.apiKeyEnv];
-    if (!value) continue;
-    log.addSecret(value);
-    ports.secretRedactor?.addSecret(value);
-    ports.runObserver?.registerSecret?.(value);
-  }
 }
 
 function verifierRunSummary(options: {
@@ -302,22 +307,70 @@ function runnableReviewCommentReply(
   return { kind: "runnable" };
 }
 
-async function verifierActorAllowed(
+/**
+ * The reply's outcome on the replied-to finding, then the verifier's verdicts. Both are anchored
+ * to the reply and the markers Pipr leaves, so the next review run rebuilding them from those
+ * markers records the same events.
+ */
+function replyOutcomes(options: {
+  threadContexts: readonly InlineThreadContext[];
+  reply: ReviewCommentReplyEvent & { parentCommentId: string };
+  actorPermission: FindingActorPermission;
+  verdicts: Awaited<ReturnType<typeof runInternalVerifier>>["verdicts"];
+  priorReviewState: PriorReviewState | undefined;
+}): {
+  immediate: FindingOutcomeEmission[];
+  /** Verdict outcomes anchored to the marker their thread action leaves. */
+  threadAction: FindingOutcomeEmission[];
+} {
+  const records = new Map(options.priorReviewState?.findings.map((record) => [record.id, record]));
+  const attribution = (findingId: string) => {
+    const stored = priorFindingAttribution(records.get(findingId));
+    return stored ? { attribution: stored } : {};
+  };
+  const thread = replyThreadContext(options.threadContexts, options.reply);
+  const verdicts = options.verdicts.map((verdict) =>
+    verifierVerdictOutcome(verdict, priorFindingAttribution(records.get(verdict.findingId))),
+  );
+  const replied: FindingOutcomeEmission[] = [
+    ...(thread
+      ? [
+          {
+            kind: "replied" as const,
+            findingId: thread.findingId,
+            actorPermission: options.actorPermission,
+            anchor: findingOutcomeAnchors.reply(replyThreadKey(thread), options.reply.commentId),
+            ...attribution(thread.findingId),
+          },
+        ]
+      : []),
+  ];
+  return {
+    immediate: [...replied, ...verdicts.filter((outcome) => !outcome.anchor)],
+    threadAction: verdicts.filter((outcome) => outcome.anchor),
+  };
+}
+
+/**
+ * The permission that allowed the reply's actor to run the verifier: `unchecked` when any actor
+ * is allowed, `author` for the change author, otherwise the host permission; undefined if denied.
+ */
+async function allowedVerifierActorPermission(
   adapter: CodeHostAdapter,
   event: ChangeRequestEventContext,
   reply: ReviewCommentReplyEvent,
   config: PiprConfig,
-): Promise<boolean> {
+): Promise<FindingActorPermission | undefined> {
   const allowed = config.publication.autoResolve.userReplies.allowedActors;
   if (allowed === "any") {
-    return true;
+    return "unchecked";
   }
   if (allowed === "author-or-write" && event.change.author?.login === reply.actor) {
-    return true;
+    return "author";
   }
   const permission = await adapter.permissions.getRepositoryPermission({
     change: event,
     actor: reply.actor,
   });
-  return hasRequiredRepositoryPermission(permission, "write");
+  return hasRequiredRepositoryPermission(permission, "write") ? permission : undefined;
 }

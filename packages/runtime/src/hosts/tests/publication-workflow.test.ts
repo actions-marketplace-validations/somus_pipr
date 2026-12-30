@@ -4,11 +4,11 @@ import type {
   ReviewProgressLease,
   ThreadAction,
 } from "../../publication/types.js";
-import { buildPublicationPlan } from "../../review/comment.js";
 import {
   renderInlineFindingMarker,
   renderVerifierResponseMarker,
-} from "../../review/prior-state.js";
+} from "../../review/comment-markers.js";
+import { buildPublicationPlan } from "../../review/publication-plan.js";
 import { PublicationError } from "../../review/publication-result.js";
 import { runtimeVersion } from "../../shared/version.js";
 import type { ChangeRequestEventContext } from "../../types.js";
@@ -46,13 +46,14 @@ class MemoryDriver implements PublicationDriver<Prepared> {
   changeHeadOnLoad?: number;
   supersedeOnLoad?: number;
   failInline = 0;
+  failReply = 0;
 
   async prepare(input: ChangeRequestEventContext): Promise<Prepared> {
     return { change: input };
   }
 
-  async assertCurrent(_prepared: Prepared, expectedHeadSha: string): Promise<void> {
-    if (this.currentHead !== expectedHeadSha) throw new Error("head changed");
+  async currentEndpoints(): Promise<{ headSha: string }> {
+    return { headSha: this.currentHead };
   }
 
   async loadOwnedState(): Promise<LoadedPublicationState> {
@@ -71,6 +72,17 @@ class MemoryDriver implements PublicationDriver<Prepared> {
       this.state.main.body = progressBody(newerToken);
     }
     return this.state.main;
+  }
+
+  async upsertComment(
+    prepared: Prepared,
+    existing: OwnedMainComment | undefined,
+    body: string,
+    kind: "main" | "command",
+  ) {
+    return kind === "main"
+      ? this.upsertMain(prepared, existing, body)
+      : this.upsertCommand(prepared, existing, body);
   }
 
   async upsertMain(_prepared: Prepared, existing: OwnedMainComment | undefined, body: string) {
@@ -127,6 +139,10 @@ class MemoryDriver implements PublicationDriver<Prepared> {
   }
 
   async replyThread(_prepared: Prepared, action: ThreadAction, _body: string): Promise<void> {
+    if (this.failReply > 0) {
+      this.failReply -= 1;
+      throw new Error(`failed reply ${action.findingId}`);
+    }
     this.writes.push(`reply:${action.findingId}`);
   }
 
@@ -178,6 +194,22 @@ describe("shared publication workflow", () => {
     expect(driver.writes).toEqual(["inline:finding-right"]);
   });
 
+  it("reports inline comments posted before a later interruption", async () => {
+    const driver = new MemoryDriver();
+    driver.state = { ...driver.state, main: { id: "main-1", body: progressBody(progressToken) } };
+    driver.supersedeOnLoad = 3;
+    const posted: string[] = [];
+    await expect(
+      publication(driver).publish({
+        change,
+        plan: plan(),
+        progressLease: lease(),
+        onInlinePosted: (findingId) => posted.push(findingId),
+      }),
+    ).rejects.toThrow("superseded");
+    expect(posted).toEqual(["finding-right"]);
+  });
+
   it("keeps owned progress intact after inline failure", async () => {
     const driver = new MemoryDriver();
     driver.state = { ...driver.state, main: { id: "main-1", body: progressBody(progressToken) } };
@@ -196,6 +228,7 @@ describe("shared publication workflow", () => {
       message: "Memory inline comment publication failed",
       result: {
         inlineComments: { posted: 1, skipped: 0, failed: 1 },
+        postedFindingIds: ["finding-left"],
         metadata: {
           inlinePublicationErrors: ["failed finding-right"],
           inlineResolutionErrors: [],
@@ -211,10 +244,12 @@ describe("shared publication workflow", () => {
     await expect(workflow.publish({ change, plan: plan() })).resolves.toMatchObject({
       mainComment: { action: "created", id: "main-1" },
       inlineComments: { posted: 2, skipped: 0, failed: 0 },
+      postedFindingIds: plan().inlineItems.map((item) => item.findingId),
     });
     await expect(workflow.publish({ change, plan: plan() })).resolves.toMatchObject({
       mainComment: { action: "updated", id: "main-1" },
       inlineComments: { posted: 0, skipped: 2, failed: 0 },
+      postedFindingIds: [],
     });
     const command = commandOptions();
     await expect(
@@ -305,6 +340,27 @@ describe("shared publication workflow", () => {
     expect(driver.writes.filter((write) => write === "resolve:finding-right")).toHaveLength(1);
     const reply = driver.state.threads[0]?.comments.at(-1)?.body;
     expect(reply).toContain("&lt;!-- spoof -->");
+  });
+
+  it("reports a thread action as applied only once its reply is on the host", async () => {
+    const driver = new MemoryDriver();
+    await publication(driver).publish({ change, plan: plan() });
+    const action = threadAction("reply");
+    const applied: ThreadAction[] = [];
+    const options = {
+      change,
+      actions: [action],
+      reviewedHeadSha: "head",
+      onThreadActionApplied: (item: ThreadAction) => applied.push(item),
+    };
+    driver.failReply = 1;
+
+    const failed = await publication(driver).publishThreadActions?.(options);
+    expect(failed?.errors).toHaveLength(1);
+    expect(applied).toEqual([]);
+
+    await publication(driver).publishThreadActions?.(options);
+    expect(applied).toEqual([action]);
   });
 
   it("matches ID-less thread actions by parent comment", async () => {
@@ -420,7 +476,7 @@ function plan(suffix = "") {
     main: "Summary.",
     inlineItems,
     reviewState: {
-      version: 1,
+      version: 2,
       reviewedHeadSha: "head",
       selectedTasks: ["review"],
       findings: inlineItems.map((item) => ({

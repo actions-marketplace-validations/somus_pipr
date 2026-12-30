@@ -1,14 +1,24 @@
 import type { RuntimeTask } from "@usepipr/sdk/internal";
 import type { CodeHostAdapter } from "../hosts/types.js";
+import { recordArtifactSafely } from "../observability/capture-sinks.js";
 import type { RunObserver } from "../observability/types.js";
-import { publicationPlanForHostCapabilities } from "../review/comment.js";
+import type { ThreadAction } from "../publication/types.js";
+import {
+  type FindingLedger,
+  type FindingLedgerContext,
+  type FindingOutcomeEmission,
+  findingLedgerContext,
+  findingOutcomeAnchors,
+} from "../review/finding-ledger.js";
 import { ReviewProgressSupersededError } from "../review/progress.js";
+import { publicationPlanForHostCapabilities } from "../review/publication-plan.js";
 import { PublicationError } from "../review/publication-result.js";
 import type { RuntimeCommandInvocation } from "../review/run-identity.js";
 import { runTaskRuntime } from "../review/task/task-runtime.js";
 import type { RuntimeLog } from "../shared/logging.js";
 import type { ChangeRequestEventContext } from "../types.js";
 import type { HostRunServices } from "./composition.js";
+import { changeRequestPiStoreDir } from "./pi-store.js";
 import type { ReviewProgressReporter } from "./review-progress.js";
 import {
   finalizeRuntimeChecks,
@@ -78,12 +88,14 @@ async function executeTaskRuntime(
     commandInvocation: options.commandInvocation,
     trustedConfigSha: options.trustedRuntime.trustedConfigSha,
     trustedConfigHash: options.trustedRuntime.trustedConfigHash,
-    piExecutable: services.piExecutable,
+    piProviderModule: services.piProviderModule,
+    piStoreDir: changeRequestPiStoreDir(services.piStoreRoot, options.event),
     piRunner: services.piRunner,
     log: services.log,
     checkSink,
     secretRedactor: services.secretRedactor,
     runObserver: services.runObserver,
+    findingLedger: services.findingLedger,
     workflowUrl: options.workflowUrl,
     progress: options.progress,
     loadPriorReviewState: () =>
@@ -134,6 +146,12 @@ async function publishCompletedReview(
   const { services } = options;
   const publish = services.adapter.publication?.publish;
   if (!publish) throw new Error("review publication is not available for this code host");
+  const ledgerContext = findingLedgerContext(
+    { event: options.event, trustedConfigHash: options.trustedRuntime.trustedConfigHash },
+    review.run,
+  );
+  const recordPublished = (findingIds: readonly string[]) =>
+    services.findingLedger.recordPublished(ledgerContext, findingIds);
   try {
     return await services.log.group("publish review", async () => {
       await options.progress?.transition("publishing-review");
@@ -141,6 +159,7 @@ async function publishCompletedReview(
         review.publicationPlan,
         services.adapter.capabilities,
       );
+      recordUnsupportedInlineFindings(services.findingLedger, ledgerContext, review, plan);
       services.log.info("publication plan", {
         inlineItems: plan.inlineItems.length,
         threadActions: plan.threadActions.length,
@@ -149,9 +168,16 @@ async function publishCompletedReview(
         change: options.event,
         plan,
         progressLease: options.progress?.lease,
+        onInlinePosted: (findingId) => recordPublished([findingId]),
+        onThreadActionApplied: threadActionOutcomeRecorder(
+          services.findingLedger,
+          ledgerContext,
+          review.threadActionOutcomes,
+        ),
       });
+      recordPublished(result.postedFindingIds);
       logPublicationResult(services.log, result);
-      await recordPublicationArtifact(services, {
+      await recordArtifactSafely(services, {
         kind: "publication-plan",
         name: "publication-result.json",
         mediaType: "application/json",
@@ -163,9 +189,53 @@ async function publishCompletedReview(
   } catch (error) {
     if (error instanceof ReviewProgressSupersededError) throw error;
     const publicationError = asPublicationError(error);
+    recordPublished(publicationError.result?.postedFindingIds ?? []);
     await recordPublicationError(services, publicationError, error);
     throw publicationError;
   }
+}
+
+/** Records inline findings the host cannot post, such as multi-line comments, as dropped. */
+function recordUnsupportedInlineFindings(
+  ledger: FindingLedger,
+  context: FindingLedgerContext,
+  review: Extract<RuntimeReview, { kind: "review" }>,
+  plan: Extract<RuntimeReview, { kind: "review" }>["publicationPlan"],
+): void {
+  const supported = new Set(plan.inlineItems.map((item) => item.findingId));
+  ledger.record(
+    context,
+    review.publicationPlan.inlineItems
+      .filter((item) => !supported.has(item.findingId))
+      .map((item) => ({
+        kind: "dropped" as const,
+        findingId: item.findingId,
+        reasonCode: "inline-unsupported" as const,
+      })),
+  );
+}
+
+/**
+ * Records verifier outcomes once the thread action that leaves their marker is on the host, so
+ * the ledger never holds an outcome whose marker a failed write left unposted.
+ */
+export function threadActionOutcomeRecorder(
+  ledger: FindingLedger,
+  context: FindingLedgerContext,
+  outcomes: readonly FindingOutcomeEmission[],
+): (action: ThreadAction) => void {
+  return (action) => {
+    const anchor =
+      action.kind === "resolve"
+        ? findingOutcomeAnchors.piprResolution(action.findingHeadSha)
+        : findingOutcomeAnchors.verifierResponse(action.responseKey);
+    ledger.record(
+      context,
+      outcomes.filter(
+        (outcome) => outcome.findingId === action.findingId && outcome.anchor === anchor,
+      ),
+    );
+  };
 }
 
 function logPublicationResult(
@@ -196,7 +266,7 @@ async function recordPublicationError(
   publicationError: PublicationError,
   cause: unknown,
 ): Promise<void> {
-  await recordPublicationArtifact(services, {
+  await recordArtifactSafely(services, {
     kind: "publication-plan",
     name: "publication-error.json",
     mediaType: "application/json",
@@ -234,18 +304,4 @@ async function finalizeFailedChecks(
       error: finalizeError instanceof Error ? finalizeError.message : String(finalizeError),
     });
   });
-}
-
-async function recordPublicationArtifact(
-  services: HostRunServices,
-  artifact: Parameters<NonNullable<RunObserver["recordArtifact"]>>[0],
-): Promise<void> {
-  try {
-    await services.runObserver?.recordArtifact?.(artifact);
-  } catch (error) {
-    services.log.warning("run capture artifact failed", {
-      kind: artifact.kind,
-      error: error instanceof Error ? error.message : "unknown capture error",
-    });
-  }
 }

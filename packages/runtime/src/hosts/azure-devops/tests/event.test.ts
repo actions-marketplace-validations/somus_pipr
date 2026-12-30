@@ -210,39 +210,6 @@ describe("Azure DevOps event parser", () => {
     }
   });
 
-  it("ignores draft service-hook pull requests without loading them", async () => {
-    const fixture = await eventFixture({
-      id: "event-draft",
-      eventType: "git.pullrequest.updated",
-      resource: {
-        pullRequestId: 7,
-        isDraft: true,
-        repository: { id: "repo-id", project: { id: "project-id", name: "project" } },
-      },
-      resourceContainers: {
-        account: { id: "account-id", baseUrl: "https://dev.azure.com/org/" },
-        collection: { id: "collection-id", baseUrl: "https://dev.azure.com/org/" },
-      },
-    });
-    let loadedChange = false;
-    try {
-      await expect(
-        parseAzureDevOpsEvent({
-          eventPath: fixture.path,
-          env: {},
-          workspace: fixture.root,
-          loadChangeRequest: async () => {
-            loadedChange = true;
-            return loaded;
-          },
-        }),
-      ).resolves.toEqual({ kind: "ignored", reason: "pull request is a draft" });
-      expect(loadedChange).toBe(false);
-    } finally {
-      await rm(fixture.root, { recursive: true, force: true });
-    }
-  });
-
   it("normalizes root comments as commands and replies as review replies", async () => {
     for (const [parentCommentId, expectedKind] of [
       [0, "command-comment"],
@@ -274,7 +241,12 @@ describe("Azure DevOps event parser", () => {
       });
       try {
         await expect(
-          parseAzureDevOpsEvent({ eventPath: fixture.path, env: {}, workspace: fixture.root }),
+          parseAzureDevOpsEvent({
+            eventPath: fixture.path,
+            env: {},
+            workspace: fixture.root,
+            loadChangeRequest: unexpectedChangeLoad,
+          }),
         ).resolves.toMatchObject(
           expectedKind === "command-comment"
             ? { kind: expectedKind, comment: { commentId: "102", changeNumber: 7 } }
@@ -286,6 +258,55 @@ describe("Azure DevOps event parser", () => {
       } finally {
         await rm(fixture.root, { recursive: true, force: true });
       }
+    }
+  });
+
+  it("keeps the thread of a reply, since comment ids repeat across threads", async () => {
+    const fixture = await eventFixture({
+      id: "event-thread-reply",
+      eventType: "ms.vss-code.git-pullrequest-comment-event",
+      resource: {
+        comment: {
+          id: 2,
+          parentCommentId: 1,
+          content: "Handled elsewhere.",
+          author: { uniqueName: "developer@example.com" },
+          _links: {
+            self: {
+              href: "https://dev.azure.com/org/_apis/git/repositories/repo-id/pullRequests/7/threads/9/comments/2",
+            },
+            threads: {
+              href: "https://dev.azure.com/org/_apis/git/repositories/repo-id/pullRequests/7/threads/9",
+            },
+          },
+        },
+        pullRequest: {
+          pullRequestId: 7,
+          repository: {
+            id: "repo-id",
+            name: "repository",
+            project: { id: "project-id", name: "project" },
+          },
+        },
+      },
+      resourceContainers: {
+        collection: { id: "collection-id", baseUrl: "https://dev.azure.com/org/" },
+      },
+    });
+    try {
+      await expect(
+        parseAzureDevOpsEvent({
+          eventPath: fixture.path,
+          env: {},
+          workspace: fixture.root,
+          loadChangeRequest: unexpectedChangeLoad,
+        }),
+      ).resolves.toMatchObject({
+        kind: "review-comment-reply",
+        reply: { commentId: "2", parentCommentId: "1", threadId: "9" },
+      });
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
     }
   });
 });
@@ -313,4 +334,8 @@ async function eventFixture(payload: unknown) {
   const eventPath = path.join(root, "event.json");
   await Bun.write(eventPath, JSON.stringify(payload));
   return { root, path: eventPath };
+}
+
+function unexpectedChangeLoad(): never {
+  throw new Error("comment events must not load the change request");
 }

@@ -1,6 +1,6 @@
 {
   "name": "@usepipr/sdk",
-  "version": "0.8.0",
+  "version": "0.9.1",
   "description": "TypeScript configuration SDK for Pipr code host review automation",
   "type": "module",
   "license": "MIT",
@@ -34,7 +34,7 @@
     }
   },
   "scripts": {
-    "build": "tsdown src/index.ts src/internal.ts --dts --format esm --out-dir dist",
+    "build": "tsdown src/index.ts src/internal.ts --dts --format esm --out-dir dist --tsconfig tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "lint": "biome lint src",

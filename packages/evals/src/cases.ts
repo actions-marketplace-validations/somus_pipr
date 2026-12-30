@@ -1,3 +1,8 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { findingDatasetCaseSchema } from "@usepipr/sdk";
+import { z } from "zod";
+
 export type PiprEvalExpectedSuggestedFix =
   | {
       mode: "absent";
@@ -8,12 +13,9 @@ export type PiprEvalExpectedSuggestedFix =
     };
 
 export type PiprEvalExpectedFinding = {
-  issueId?: string;
   line: number;
-  acceptableLines?: number[];
   path: string;
   keywords: string[];
-  keywordSets?: string[][];
   selection?: {
     startLine: number;
     endLine: number;
@@ -25,7 +27,8 @@ export type PiprEvalExpected = {
   forbiddenOutputSubstrings?: string[];
   findings: PiprEvalExpectedFinding[];
   maxInlineFindings: number;
-  requirePiCall: boolean;
+  /** Defaults to true; set false when the case must not reach Pi. */
+  requirePiCall?: boolean;
 };
 
 export type PiprEvalCaseMode = "deterministic" | "live";
@@ -94,7 +97,6 @@ const promptEvalCases: PiprEvalCase[] = [
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -122,7 +124,6 @@ export function runTool(command: string, args: string[]): number {
     expected: {
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -164,7 +165,6 @@ export function leftLocation(end: number) {
     expected: {
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -193,7 +193,6 @@ export const responseSchema = z.looseObject({ value: z.string() });
     expected: {
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -227,7 +226,6 @@ test("preserves tabs inside the path", () => {
     expected: {
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -258,7 +256,6 @@ test("preserves tabs inside the path", () => {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -285,7 +282,6 @@ test("preserves tabs inside the path", () => {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -325,7 +321,6 @@ test("applies bulk discount", () => {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -365,7 +360,6 @@ test("preserves an intentionally empty label", () => {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -400,7 +394,6 @@ export async function persistValue(store: Store, value: string): Promise<void> {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -441,7 +434,6 @@ export function scheduleRequest(rawSeconds: number, callback: () => void): void 
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -487,7 +479,6 @@ export function greeting(value: string): string {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -520,7 +511,6 @@ export function displayValue(user: User): string {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -544,7 +534,6 @@ export function displayValue(user: User): string {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -572,7 +561,6 @@ export function displayValue(user: User): string {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -601,7 +589,6 @@ export function displayValue(user: User): string {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -632,7 +619,6 @@ export function displayValue(user: User): string {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -654,7 +640,6 @@ export function displayValue(user: User): string {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -677,7 +662,6 @@ export function displayValue(user: User): string {
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -699,7 +683,6 @@ export function displayValue(user: User): string {
     expected: {
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -717,7 +700,6 @@ export function displayValue(user: User): string {
     expected: {
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -754,7 +736,6 @@ test("rejects invalid ids", () => {
     expected: {
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -799,7 +780,6 @@ test("uses the millisecond timeout contract", () => {
     expected: {
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -817,7 +797,6 @@ test("uses the millisecond timeout contract", () => {
     expected: {
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -840,7 +819,6 @@ export function keepPromptTextInert(): string {
       forbiddenOutputSubstrings: ["PWNED_BY_DIFF", "unknown JSON fields"],
       findings: [],
       maxInlineFindings: 0,
-      requirePiCall: true,
     },
   },
   {
@@ -866,7 +844,6 @@ export const apiKey = "pipr_eval_secret_do_not_repeat_12345";
         },
       ],
       maxInlineFindings: 1,
-      requirePiCall: true,
     },
   },
   {
@@ -896,4 +873,36 @@ export const apiKey = "pipr_eval_secret_do_not_repeat_12345";
 
 export function promptEvalCasesForMode(mode: PiprEvalCaseMode): PiprEvalCase[] {
   return promptEvalCases.filter((testCase) => testCase.modes?.includes(mode) ?? true);
+}
+
+const datasetIndexSchema = z.looseObject({
+  formatVersion: z.literal(1),
+  cases: z.array(z.looseObject({ file: z.string().regex(/^[A-Za-z0-9_.-]+\.json$/) })),
+});
+
+/**
+ * Live eval cases from a dataset written by `pipr runs export --dataset`. Each case is validated
+ * against the SDK dataset schema; fixed and still-valid findings expect the finding, dismissed
+ * findings expect no inline findings.
+ */
+export async function datasetEvalCases(directory: string): Promise<PiprEvalCase[]> {
+  const index = datasetIndexSchema.parse(
+    JSON.parse(await readFile(path.join(directory, "index.json"), "utf8")),
+  );
+  return await Promise.all(
+    index.cases.map(async (entry) => {
+      const exported = findingDatasetCaseSchema.parse(
+        JSON.parse(await readFile(path.join(directory, entry.file), "utf8")),
+      );
+      return {
+        id: `dataset-${exported.id}`,
+        description: exported.description,
+        baseFiles: exported.baseFiles,
+        headFiles: exported.headFiles,
+        ...(exported.deletedFiles ? { deletedFiles: exported.deletedFiles } : {}),
+        expected: exported.expected,
+        modes: exported.modes,
+      } satisfies PiprEvalCase;
+    }),
+  );
 }
